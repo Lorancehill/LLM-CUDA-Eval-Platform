@@ -1,6 +1,10 @@
 # 忽略密钥文件 (千万不能传)
 .env
 
+# 内部文档：不随公开仓库发布，仅本地保留
+/NOTES.md
+/ROADMAP.md
+
 # 忽略编译生成的二进制文件
 baseline
 matrix_mul
