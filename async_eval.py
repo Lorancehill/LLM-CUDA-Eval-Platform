@@ -16,6 +16,7 @@ from openai import AsyncOpenAI
 
 import eval_logic
 import gemm_checks
+import l3
 import profiler
 import rag
 import roofline
@@ -537,15 +538,42 @@ def _extract_code(text: str) -> str:
                   fence.group(1).lstrip("\r\n"), flags=re.IGNORECASE).strip()
 
 
-def _docker_command(workdir, name, source, binary):
-    """宿主只传 argv。容器内脚本只使用系统生成的文件名。"""
-    repeats = " && ".join(f"./{binary}" for _ in range(TIMING_REPEATS))
+def _container(workdir, name, script):
     return [
         "docker", "run", "--rm", "--name", name, "--memory=2g", "--cpus=1.0",
         "--network", "none", "--user", f"{os.getuid()}:{os.getgid()}",
         "-v", f"{workdir}:/app", "-w", "/app", "--gpus", "all", CUDA_IMAGE,
-        "bash", "-c", f"nvcc -arch=sm_120 {source} -o {binary} && {repeats}",
+        "bash", "-c", script,
     ]
+
+
+async def _audit(work, source):
+    """Rebuild with exact allocations, keeping instrumented runs out of timing."""
+    reports = []
+    for tool in l3.TOOLS:
+        name = f"l3-{uuid.uuid4().hex[:12]}"
+        compile_cmd = (f"nvcc -lineinfo -arch=sm_120 -DGEMM_DIRECT {source} -o audit && "
+                       if tool == "memcheck" else "")
+        script = (f"export HOME=/tmp; {compile_cmd}compute-sanitizer --tool {tool} "
+                  "--error-exitcode 86 --print-limit 5 --log-file /tmp/audit.log ./audit; "
+                  "rc=$?; cat /tmp/audit.log >&2; exit $rc")
+        async with gpu_sem:
+            try:
+                rc, _, stderr, timeout = await _docker_run(
+                    _container(work,name,script),name,timeout=_env_int("L3_TIMEOUT_SECONDS",120))
+                report = l3.classify(tool,rc,stderr.decode(errors="replace"),timeout)
+            except OSError as exc:
+                report = l3.classify(tool,None,str(exc))
+        reports.append(report)
+        if report["status"] != "pass":
+            break
+    return reports
+
+
+def _docker_command(workdir, name, source, binary):
+    """宿主只传 argv。容器内脚本只使用系统生成的文件名。"""
+    repeats = " && ".join(f"./{binary}" for _ in range(TIMING_REPEATS))
+    return _container(workdir,name,f"nvcc -arch=sm_120 {source} -o {binary} && {repeats}")
 
 
 def _failure_feedback(record, stdout, stderr):
@@ -593,6 +621,11 @@ async def _run_candidate(size, ref, record):
         out = stdout.decode(errors="replace")
         err = stderr.decode(errors="replace")
         record.update(returncode=rc, timed_out=timeout)
+        guard = l3.guard_status(rc,err)
+        record["l3"] = {"guard":guard,"status":"guard_only" if guard=="pass" else guard,"tools":[]}
+        if guard in ("boundary_write","input_write"):
+            record["error_feedback"] = f"L3 {guard}: {err[-400:]}。检查边界和步长，A/B 必须保持只读。"
+            return None,None
         path = work / record["out_bin"]
         if rc == 0 and not timeout and not path.is_symlink() and path.is_file():
             try:
@@ -606,6 +639,13 @@ async def _run_candidate(size, ref, record):
                 record["error_feedback"] += f" 按 legacy/random1/random2/signed/cancel 顺序的超差元素数为 {record['validation_errors']}，检查行列、步长及边界。"
             return None, None
 
+        if os.getenv("L3_SANITIZER","0")=="1":
+            reports = await _audit(work,source)
+            last = reports[-1]
+            record["l3"].update(status=last["status"], tools=reports)
+            if last["status"]!="pass":
+                record.update(ok=False,error_feedback=f"L3 {last['tool']} {last['status']}: {last['diagnostic']}")
+                return None,None
         record["time_sec"] = eval_logic.parse_time_seconds_median(out)
         try:
             if (work / binary).is_symlink():
@@ -756,6 +796,9 @@ async def evaluate_matrix(matrix_size, run_id, env_snapshot) :
         record["code"] = pure_code
         got, profile = await _run_candidate(matrix_size, ref, record)
         if not record["ok"]:
+            if record.get("l3",{}).get("status") in ("unavailable","timeout","inconclusive") and record["l3"]["tools"]:
+                print(f"[{matrix_size}] L3 检查未完成，停止本尺寸，保留已验证结果。")
+                break
             messages.extend([{"role": "assistant", "content": raw_text},
                              {"role": "user", "content": record["error_feedback"]}])
             if prev_retrieved:
@@ -946,6 +989,7 @@ async def evaluate_matrix(matrix_size, run_id, env_snapshot) :
         env_snapshot = env_snapshot,
         knowledge = knowledge,
     )
+    payload["l3_policy"] = "strict" if os.getenv("L3_SANITIZER","0")=="1" else "guards"
     payload["shape"] = operator_spec["shape"]
     payload["validation"] = {"cases": list(gemm_checks.CASE_NAMES), "seed": gemm_checks.SEED}
     path, index_path = eval_logic.persist_result(payload, RESULTS_DIR)

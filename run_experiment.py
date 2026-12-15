@@ -28,6 +28,7 @@ import sys
 import uuid
 from pathlib import Path
 
+import l3
 from eval_logic import index_lock, validate_id
 from gemm_shape import parse_sizes
 from result_io import atomic_text, load_result, timing
@@ -135,7 +136,11 @@ def run_one(args, cell: dict, run_id: str) -> tuple[int, str]:
 
 
 def _ids(values):
-    return [value for value in values if isinstance(value, str)] if isinstance(values, list) else []
+    return (
+        [value for value in values if isinstance(value, str)]
+        if isinstance(values, list)
+        else []
+    )
 
 
 def _size_metrics(data):
@@ -147,6 +152,14 @@ def _size_metrics(data):
     applied = {cid for a in attempts for cid in _ids(a.get("applied_cards"))}
     return {
         "success": data["success"],
+        "l3_incomplete": any(
+            isinstance(a.get("l3"), dict)
+            and a["l3"].get("tools")
+            and l3.audit_status(a) in ("unavailable", "timeout", "inconclusive")
+            for a in attempts
+        ),
+        "l3_best": l3.audit_summary(attempts, data["best"].get("attempt")),
+        "l3_last": l3.audit_status(attempts[-1]) if attempts else "unknown",
         "best_sec": best,
         "first_sec": first_time,
         "first_source": first_source,
@@ -174,7 +187,9 @@ def read_run_metrics(run_id: str, sizes: list[int]) -> dict:
         metrics.setdefault("model", data.get("model"))
         for key in ("git_commit", "git_dirty", "EXPERIMENT_ID", "CONDITION", "REPEAT"):
             metrics.setdefault(key, data["env"].get(key))
-        models.update(a["model"] for a in data["attempts"] if isinstance(a.get("model"), str))
+        models.update(
+            a["model"] for a in data["attempts"] if isinstance(a.get("model"), str)
+        )
     metrics["response_models"] = ";".join(sorted(models))
     return metrics
 
@@ -237,7 +252,13 @@ def _fmt_sec(v) -> str:
 
 
 def _summary_row(
-    args, cell: dict, run_id: str, status: str, metrics: dict, model: str | None, note: str
+    args,
+    cell: dict,
+    run_id: str,
+    status: str,
+    metrics: dict,
+    model: str | None,
+    note: str,
 ) -> dict:
     row = {
         "exp_id": args.exp,
@@ -257,7 +278,15 @@ def _summary_row(
     for size, e in metrics["sizes"].items():
         row[f"best_{size}_sec"] = e.get("best_sec")
         row[f"first_{size}_sec"] = e.get("first_sec")
-        for key in ("timing_source", "first_source", "cards_loaded", "applied_cards", "candidates"):
+        for key in (
+            "l3_best",
+            "l3_last",
+            "timing_source",
+            "first_source",
+            "cards_loaded",
+            "applied_cards",
+            "candidates",
+        ):
             row[f"{size}_{key}"] = e.get(key)
     row["note"] = note
     return row
@@ -277,12 +306,17 @@ def run_cell(args, cell):
             if archive_run(args, run_id) is None:
                 raise OSError(f"归档时结果目录丢失：{run_id}")
             status = "ok" if success else "failed"
+            if any(e.get("l3_incomplete") for e in metrics["sizes"].values()):
+                status = "unverified"
+                notes.append("L3 工具未完成，保留结果，不作为内核缺陷统计")
             break
         reason = error or "; ".join(metrics["errors"]) or f"退出码与结果冲突 rc={rc}"
         notes.append(f"{run_id}: {reason}")
         _quarantine_run(args, run_id)
         status = "skipped"
-    return _summary_row(args, cell, run_id, status, metrics, args.model, " | ".join(notes))
+    return _summary_row(
+        args, cell, run_id, status, metrics, args.model, " | ".join(notes)
+    )
 
 
 def run_batch(args, cells):
@@ -293,7 +327,10 @@ def run_batch(args, cells):
     path.touch(exist_ok=False)
     rows = []
     for i, cell in enumerate(cells, 1):
-        print(f"[{i}/{len(cells)}] {cell['condition']} repeat={cell['repeat']}", flush=True)
+        print(
+            f"[{i}/{len(cells)}] {cell['condition']} repeat={cell['repeat']}",
+            flush=True,
+        )
         row = run_cell(args, cell)
         rows.append(row)
         with atomic_text(path) as f:
@@ -301,23 +338,51 @@ def run_batch(args, cells):
             writer.writeheader()
             writer.writerows(rows)
         bests = " | ".join(_fmt_sec(row[f"best_{s}_sec"]) for s in cell["sizes"])
-        print(f"    {row['status']} {row['n_ok']}/{row['n_sizes']}  {bests} {row['note']}", flush=True)
+        print(
+            f"    {row['status']} {row['n_ok']}/{row['n_sizes']}  {bests} {row['note']}",
+            flush=True,
+        )
     print(f"汇总已写：{path}")
     return int(any(row["status"] != "ok" for row in rows))
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="一键跑批 async_eval.py（P0-3）")
-    ap.add_argument("--exp", default="exp1", help="实验 ID（也是 experiments/{exp} 目录名，EXPERIMENT_ID）")
+    ap.add_argument(
+        "--exp",
+        default="exp1",
+        help="实验 ID（也是 experiments/{exp} 目录名，EXPERIMENT_ID）",
+    )
     ap.add_argument("--sizes", default="256,512,1024", help="N 或 MxNxK，逗号分隔")
     ap.add_argument("--kb", default="0,1", help="知识库消融取值，逗号分隔（1=开 0=关）")
     ap.add_argument("--repeats", type=int, default=3, help="每个条件的重复次数")
-    ap.add_argument("--order-seed", type=int, help="按重复轮分块，使用给定种子随机交错条件")
-    ap.add_argument("--model", default=None, help="MODEL 环境变量（缺省用 async_eval 默认 deepseek-chat）")
-    ap.add_argument("--cond", default="kb", help="条件标签前缀（默认 kb，条件名 = 前缀+kb 值，如 kb0/kb1）")
-    ap.add_argument("--topk", type=int, default=None, help="KNOWLEDGE_TOPK 覆盖（缺省用 async_eval 默认 3）")
-    ap.add_argument("--run-timeout", type=int, default=1800, help="单个 run 的超时秒数（默认 1800）")
-    ap.add_argument("--python", default=sys.executable, help="运行 async_eval.py 的解释器（默认当前解释器）")
+    ap.add_argument(
+        "--order-seed", type=int, help="按重复轮分块，使用给定种子随机交错条件"
+    )
+    ap.add_argument(
+        "--model",
+        default=None,
+        help="MODEL 环境变量（缺省用 async_eval 默认 deepseek-chat）",
+    )
+    ap.add_argument(
+        "--cond",
+        default="kb",
+        help="条件标签前缀（默认 kb，条件名 = 前缀+kb 值，如 kb0/kb1）",
+    )
+    ap.add_argument(
+        "--topk",
+        type=int,
+        default=None,
+        help="KNOWLEDGE_TOPK 覆盖（缺省用 async_eval 默认 3）",
+    )
+    ap.add_argument(
+        "--run-timeout", type=int, default=1800, help="单个 run 的超时秒数（默认 1800）"
+    )
+    ap.add_argument(
+        "--python",
+        default=sys.executable,
+        help="运行 async_eval.py 的解释器（默认当前解释器）",
+    )
     ap.add_argument("--dry-run", action="store_true", help="只打印计划，不真正执行")
     args = ap.parse_args()
 

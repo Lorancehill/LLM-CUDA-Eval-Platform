@@ -38,6 +38,15 @@ NCU_ROOT=$HOME/.local/nsight-compute/2026.4.0 bash baselines/gemm.sh 512x512x512
 
 用 `python study_correctness.py > validation.csv` 在本地 GPU 执行受控缺陷实验，无需模型。每行是一种形状、种子与实现的组合；五个输入列为超差元素数。reject_v1/v2/v3 表示分别使用第一组、前三组和全部五组时是否拒绝。单行输入的 transpose_A 是等价实现，统计缺陷时应排除。有限输入测试不能证明任意输入正确或排除访存错误。
 
+### L3 运行时检查
+
+生成评测的默认驱动为每个 A、B、C 缓冲区两端各留 256 字节，逐输入检查标记及 A/B 原值，检查开销在 CUDA Event 区间外。guard_only 只代表轻量检查，不能确认没有越界读、竞争或同步错误。不会改变独立的 baselines/gemm.sh。
+
+- 先执行 `python study_l3.py > study.json`，仅用本地固定候选和 NVIDIA Docker，关闭宿主 NCU。四种工具先跑无缺陷对照，对照通过才测对应故障探针。查看 JSON 中的 status，不要仅看进程退出码。
+- 确认环境支持后用 `L3_SANITIZER=1 HOST_NCU=0 SIZES=17x13x7 python async_eval.py` 启用严格模式（需要 API）。数值校验后按原始分配大小重新编译，顺序运行 memcheck、racecheck、initcheck、synccheck，任何一项未通过即停止本轮。每项超时由 L3_TIMEOUT_SECONDS 控制，默认 120 秒；批跑注意总时限。
+- 每轮 JSON 记录 l3.guard/status/tools。严格模式仅 pass 进入排名。finding 为明确诊断；unavailable、inconclusive、timeout 不作内核缺陷归因。批跑汇总增加 l3_best、l3_last 后缀列，工具未完成的运行标为 unverified。旧数据 unknown。
+- 参考 [NVIDIA Compute Sanitizer](https://docs.nvidia.com/compute-sanitizer/ComputeSanitizer/index.html)。WSL 上若出现 WDDM debugger interface 初始化失败，请先由管理员核对 Windows 端调试接口配置。
+
 ## 快速开始
 
 ```bash
