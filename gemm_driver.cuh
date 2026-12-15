@@ -1,4 +1,4 @@
-// Compiled after the candidate. Input file holds three consecutive FP32 A,B pairs.
+// Compiled after the candidate. Input file holds GEMM_CASES consecutive FP32 A,B pairs.
 #include <cstdio>
 #define GEMM_CHECK(x) do { auto rc_=(x); if(rc_!=cudaSuccess){fprintf(stderr,"%s: %s\n",#x,cudaGetErrorString(rc_));return 2;} }while(0)
 int main(){
@@ -15,7 +15,7 @@ int main(){
     cudaEvent_t start,stop;
     GEMM_CHECK(cudaEventCreate(&start));
     GEMM_CHECK(cudaEventCreate(&stop));
-    for(int pass=0;pass<3;++pass){
+    for(int pass=0;pass<GEMM_CASES;++pass){
         if(fread(host,1,sa+sb,input)!=sa+sb)return 4;
         GEMM_CHECK(cudaMemcpy(a,host,sa,cudaMemcpyHostToDevice));
         GEMM_CHECK(cudaMemcpy(b,host+sa/4,sb,cudaMemcpyHostToDevice));

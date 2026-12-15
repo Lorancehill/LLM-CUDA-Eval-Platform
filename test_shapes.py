@@ -46,7 +46,29 @@ def test_rectangular_results():
         assert metrics["flops"] == 2 * 17 * 13 * 7
 
 
+def test_signed_and_cancel_probes():
+    refs = gemm_checks.prepare("17x13x7")
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "wrong.bin"
+        np.abs(np.stack(refs)).astype("f").tofile(path)
+        _, errors, _ = gemm_checks.check(path, "17x13x7", refs)
+        assert not any(errors[:3]) and all(errors[3:])
+        bad = np.stack(refs).astype("f")
+        bad[-1, 0, 0] = np.nan
+        bad.tofile(path)
+        _, errors, _ = gemm_checks.check(path, "17x13x7", refs)
+        assert errors[-1] == 1
+
+
+def test_single_row_signed_probe():
+    for size in ("1x7x3", 1):
+        a, b = list(gemm_checks.cases(size))[3]
+        assert (a @ b)[0, 0] < 0 and (np.abs(a) @ b)[0, 0] > 0
+
+
 if __name__ == "__main__":
+    test_single_row_signed_probe()
+    test_signed_and_cancel_probes()
     test_shape_keys()
     test_transposed_a_false_positive()
     test_rectangular_results()

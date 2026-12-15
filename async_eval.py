@@ -93,7 +93,7 @@ RESULTS_DIR = "results"
 # 配置的 API 模型别名；真实服务模型以 response.model 为准，逐轮落盘。
 # 可用 MODEL 环境变量覆盖（P0-1：批跑脚本按 run 注入不同模型）。
 MODEL_NAME = os.getenv("MODEL", "deepseek-chat") or "deepseek-chat"
-PROMPT_VERSION = "gemm_v2_three_inputs"
+PROMPT_VERSION = "gemm_v3_signed_cancel"
 
 # 目标内核名 demangled 正则（模型生成的 matmul 内核常见命名）。
 # 多 kernel 代码里用 --kernel-name 过滤，避免误采 init/融合算子等第一个 launch。
@@ -579,6 +579,7 @@ async def _run_candidate(size, ref, record):
         driver = Path(__file__).with_name("gemm_driver.cuh").read_text(encoding="utf-8")
         program = (f'#include <cuda_runtime.h>\n#line 1 "{source}"\n' + record["code"]
                    + f'\n#define GEMM_M {m}\n#define GEMM_N {n}\n#define GEMM_K {k}\n'
+                   + f'#define GEMM_CASES {len(gemm_checks.CASE_NAMES)}\n'
                    + f'#define GEMM_OUTPUT "{record["out_bin"]}"\n' + driver)
         (work / source).write_text(program, encoding="utf-8")
         name = f"{binary}-{uuid.uuid4().hex[:12]}"
@@ -602,7 +603,7 @@ async def _run_candidate(size, ref, record):
         if not record["ok"]:
             record["error_feedback"] = _failure_feedback(record, out, err)
             if record.get("validation_errors"):
-                record["error_feedback"] += f" 三组输入的超差元素数为 {record['validation_errors']}，检查行列、步长及边界。"
+                record["error_feedback"] += f" 按 legacy/random1/random2/signed/cancel 顺序的超差元素数为 {record['validation_errors']}，检查行列、步长及边界。"
             return None, None
 
         record["time_sec"] = eval_logic.parse_time_seconds_median(out)
@@ -946,7 +947,7 @@ async def evaluate_matrix(matrix_size, run_id, env_snapshot) :
         knowledge = knowledge,
     )
     payload["shape"] = operator_spec["shape"]
-    payload["validation"] = {"cases": ["legacy", "random1", "random2"], "seed": 20261215}
+    payload["validation"] = {"cases": list(gemm_checks.CASE_NAMES), "seed": gemm_checks.SEED}
     path, index_path = eval_logic.persist_result(payload, RESULTS_DIR)
     print(f"[{matrix_size}] 证据链已落盘：{path}（索引 {index_path}）")
 
