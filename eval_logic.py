@@ -20,6 +20,8 @@ import tempfile
 from contextlib import contextmanager
 from typing import Any, Literal, TypedDict
 
+from gemm_shape import key as shape_key
+
 SCHEMA_VERSION = 2
 
 
@@ -424,8 +426,8 @@ def write_result_json(payload: dict[str, Any], results_dir: str) -> str :
         raise ValueError(f"payload 缺少必需字段：{exc}") from exc
 
     validate_id(run_id)
-    if type(matrix_size) is not int or matrix_size < 1:
-        raise ValueError("matrix_size 必须是正整数")
+    if matrix_size != shape_key(matrix_size):
+        raise ValueError("matrix_size 必须是标准 N 或 MxNxK")
     run_dir = os.path.join(results_dir, run_id)
     os.makedirs(run_dir, exist_ok = True)
     path = os.path.join(run_dir, f"{matrix_size}.json")

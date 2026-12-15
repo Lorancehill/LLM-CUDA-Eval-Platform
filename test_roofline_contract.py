@@ -9,8 +9,8 @@ import tempfile
 import numpy as np
 
 import async_eval
+import gemm_checks
 import roofline
-import validate
 
 REQUIRED_METRIC_KEYS = {
     "profile_source",
@@ -211,7 +211,7 @@ def _fake_client(responses):
 
 def _fake_docker_run(n):
     async def fake(cmd, container_name, timeout=None):
-        ref = validate.reference_matmul(n)
+        ref = np.stack(gemm_checks.prepare(n))
         workdir = cmd[cmd.index("-v") + 1].removesuffix(":/app")
         ref.astype(np.float32).tofile(os.path.join(workdir, f"cuda_output_{n}.bin"))
         return 0, b"Time: 0.5 seconds\n", b"", False

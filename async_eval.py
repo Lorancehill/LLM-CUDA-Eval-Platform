@@ -15,10 +15,11 @@ from dotenv import load_dotenv
 from openai import AsyncOpenAI
 
 import eval_logic
+import gemm_checks
 import profiler
 import rag
 import roofline
-import validate
+from gemm_shape import dimensions, parse_sizes
 
 load_dotenv()
 
@@ -92,7 +93,7 @@ RESULTS_DIR = "results"
 # 配置的 API 模型别名；真实服务模型以 response.model 为准，逐轮落盘。
 # 可用 MODEL 环境变量覆盖（P0-1：批跑脚本按 run 注入不同模型）。
 MODEL_NAME = os.getenv("MODEL", "deepseek-chat") or "deepseek-chat"
-PROMPT_VERSION = "matmul_v1"
+PROMPT_VERSION = "gemm_v2_three_inputs"
 
 # 目标内核名 demangled 正则（模型生成的 matmul 内核常见命名）。
 # 多 kernel 代码里用 --kernel-name 过滤，避免误采 init/融合算子等第一个 launch。
@@ -123,15 +124,13 @@ def _knowledge_config() :
 
 
 def build_prompt(matrix_size, knowledge_block = None) :
+    m,n,k = dimensions(matrix_size)
     reqs = (
-        f"请用C++和CUDA写一个 {matrix_size}*{matrix_size} 的矩阵乘法代码。要求：\n"
-        "1. 矩阵类型用 float（32位浮点），初始化 A[i][j] = ((i+j)%10)*0.1f，B[i][j] = ((i*3+j)%10)*0.1f；\n"
-        "2. 用 wall-clock 测量 kernel 执行耗时（用 std::chrono::high_resolution_clock 或 CUDA event，"
-        "在 kernel 启动前后各调一次 cudaDeviceSynchronize；不要用 clock()，它测的是 CPU 时间），"
-        "并打印出 'Time: xxx seconds'；\n"
-        "3. 打印 'C[0][0] = xxx' 用于结果校验；\n"
-        f"4. 将结果矩阵 C（先 cudaMemcpy 从 device 拷回 host）以二进制写入文件 'cuda_output_{matrix_size}.bin'："
-        f"fopen('cuda_output_{matrix_size}.bin','wb') 后 fwrite(C, sizeof(float), {matrix_size}*{matrix_size}, fp)。\n"
+        f"写 CUDA 行主序 FP32 GEMM：A[{m},{k}] × B[{k},{n}] = C[{m},{n}]。\n"
+        "只输出名为 matmul 的 __global__ 内核以及如下主机启动函数的实现：\n"
+        "void launch_gemm(const float* A, const float* B, float* C, int M, int N, int K)\n"
+        "三个指针均为设备地址，默认流启动一次。使用向上取整网格，检查边缘，不可假定整除或对称。"
+        "平台提供 main、多组输入、计时和校验。不要编写 main、I/O、分配或调用外部库。\n"
     )
     if knowledge_block :
         # 知识库检索结果放在靠后位置（RAG 设计 §5.4：靠后 + 显式引用要求）
@@ -569,13 +568,19 @@ def _failure_feedback(record, stdout, stderr):
 
 async def _run_candidate(size, ref, record):
     """每轮独立工作目录。先验证并保留矩阵快照，再让画像程序重跑二进制。"""
+    m,n,k = dimensions(size)
     number = record["attempt"]
     source = f"matrix_mul_{size}_attempt{number}.cu"
     binary = f"test_{size}_attempt{number}"
     record.update(cu_filename=source, binary=binary)
     with tempfile.TemporaryDirectory(prefix="cuda-eval-") as tmp:
         work = Path(tmp)
-        (work / source).write_text(record["code"], encoding="utf-8")
+        gemm_checks.write_inputs(work / "inputs.bin", size)
+        driver = Path(__file__).with_name("gemm_driver.cuh").read_text(encoding="utf-8")
+        program = (f'#include <cuda_runtime.h>\n#line 1 "{source}"\n' + record["code"]
+                   + f'\n#define GEMM_M {m}\n#define GEMM_N {n}\n#define GEMM_K {k}\n'
+                   + f'#define GEMM_OUTPUT "{record["out_bin"]}"\n' + driver)
+        (work / source).write_text(program, encoding="utf-8")
         name = f"{binary}-{uuid.uuid4().hex[:12]}"
         cmd = _docker_command(work, name, source, binary)
         async with gpu_sem:
@@ -590,13 +595,14 @@ async def _run_candidate(size, ref, record):
         path = work / record["out_bin"]
         if rc == 0 and not timeout and not path.is_symlink() and path.is_file():
             try:
-                got = validate.load_matrix(path, size)
-                rtol, atol = validate.default_tolerance(size)
-                record["ok"], record["max_diff"] = validate.matrices_close(ref, got, rtol=rtol, atol=atol)
-            except ValueError as exc:
+                got, errors, diff = gemm_checks.check(path, size, ref)
+                record.update(ok=not any(errors), max_diff=diff, validation_errors=errors)
+            except (OSError, ValueError) as exc:
                 err += f"\n{exc}"
         if not record["ok"]:
             record["error_feedback"] = _failure_feedback(record, out, err)
+            if record.get("validation_errors"):
+                record["error_feedback"] += f" 三组输入的超差元素数为 {record['validation_errors']}，检查行列、步长及边界。"
             return None, None
 
         record["time_sec"] = eval_logic.parse_time_seconds_median(out)
@@ -639,9 +645,10 @@ async def evaluate_matrix(matrix_size, run_id, env_snapshot) :
             print(f"[知识库] ⚠️ {knowledge_warning}")
         else :
             print(f"[知识库] 已加载 {len(cards)} 张策略卡")
+    m,n,k = dimensions(matrix_size)
     operator_spec = {
         "operator": "matmul",
-        "shape": {"M": matrix_size, "N": matrix_size, "K": matrix_size, "batch": 1},
+        "shape": {"M": m, "N": n, "K": k, "batch": 1},
         "dtype": "float32",
     }
     # 本次 run 检索到的策略卡 id 集合（落盘 results 的 knowledge 字段，供消融回溯）
@@ -662,7 +669,7 @@ async def evaluate_matrix(matrix_size, run_id, env_snapshot) :
     max_retries = 3
 
     # 参考结果（float64，见 validate.reference_matmul）
-    ref = validate.reference_matmul(matrix_size)
+    ref = gemm_checks.prepare(matrix_size)
     out_bin = f"cuda_output_{matrix_size}.bin"
 
     # 记录每一次 attempt 的内核耗时（秒）；无输出（超时/编译失败）记 None。
@@ -938,6 +945,8 @@ async def evaluate_matrix(matrix_size, run_id, env_snapshot) :
         env_snapshot = env_snapshot,
         knowledge = knowledge,
     )
+    payload["shape"] = operator_spec["shape"]
+    payload["validation"] = {"cases": ["legacy", "random1", "random2"], "seed": 20261215}
     path, index_path = eval_logic.persist_result(payload, RESULTS_DIR)
     print(f"[{matrix_size}] 证据链已落盘：{path}（索引 {index_path}）")
 
@@ -955,14 +964,9 @@ async def main() :
     # 尺寸由 SIZES 环境变量控制（逗号分隔，缺省 256,512,1024）。
     # P1：run_experiment 注入 SIZES，保证 smoke/分段实验只跑指定尺寸，不再写死三尺寸。
     try :
-        parsed = [int(x) for x in os.getenv("SIZES", "256,512,1024").split(",") if x.strip()]
-    except ValueError :
-        print("[启动] ❌ SIZES 环境变量不是合法整数列表，退出。")
-        return 1
-    # 保序去重，避免并发写同一份尺寸结果。
-    sizes = list(dict.fromkeys(size for size in parsed if size > 0))
-    if not sizes or any(size <= 0 for size in parsed):
-        print("[启动] ❌ SIZES 为空或含非正数，退出。")
+        sizes = parse_sizes(os.getenv("SIZES", "256,512,1024"))
+    except ValueError as exc:
+        print(f"[启动] SIZES 参数错误：{exc}")
         return 1
 
     print("================ 开始并发评测 ================")

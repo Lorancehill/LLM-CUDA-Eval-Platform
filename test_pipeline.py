@@ -8,11 +8,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import numpy as np
+
 import async_eval as ae
 import dashboard
 import eval_logic
+import gemm_checks
 import run_experiment as batch
-import validate
 from result_io import atomic_text
 
 
@@ -168,7 +170,7 @@ def test_cross_clock_ranking():
 
 
 def test_failed_container_cannot_pass_with_valid_output():
-    ref = validate.reference_matmul(16)
+    ref = np.stack(gemm_checks.prepare(16))
     folders = []
 
     async def fake(cmd, name):
@@ -220,7 +222,7 @@ def test_disable_host_ncu_skips_executable():
 
 
 def test_validated_matrix_is_not_replaced_by_profile_replay():
-    ref = validate.reference_matmul(16)
+    ref = np.stack(gemm_checks.prepare(16))
 
     async def fake(cmd, name):
         work = Path(cmd[cmd.index("-v") + 1].removesuffix(":/app"))
@@ -234,7 +236,7 @@ def test_validated_matrix_is_not_replaced_by_profile_replay():
         record = ae._empty_record("cuda_output_16.bin")
         record.update(code="// test", attempt=1)
         got, _ = asyncio.run(ae._run_candidate(16, ref, record))
-        assert record["ok"] and (got == ref.astype("float32")).all()
+        assert record["ok"] and (got == ref[0].astype("float32")).all()
 
 
 if __name__ == "__main__":

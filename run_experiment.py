@@ -29,6 +29,7 @@ import uuid
 from pathlib import Path
 
 from eval_logic import index_lock, validate_id
+from gemm_shape import parse_sizes
 from result_io import atomic_text, load_result, timing
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -48,9 +49,7 @@ def _kb_enabled(kb: str) -> bool:
 def build_cells(args) -> list[dict]:
     """验证并展开试验矩阵，避免重复预算和同名 CSV 列。"""
     experiment = validate_id(getattr(args, "exp", "exp1"))
-    sizes = list(dict.fromkeys(int(x) for x in args.sizes.split(",")))
-    if not sizes or min(sizes) < 1:
-        raise ValueError("--sizes 必须是正整数列表")
+    sizes = parse_sizes(args.sizes)
     kbs = [x.strip().lower() for x in args.kb.split(",")]
     if len({_kb_enabled(k) for k in kbs}) != len(kbs):
         raise ValueError("--kb 条件重复")
@@ -310,7 +309,7 @@ def run_batch(args, cells):
 def main() -> int:
     ap = argparse.ArgumentParser(description="一键跑批 async_eval.py（P0-3）")
     ap.add_argument("--exp", default="exp1", help="实验 ID（也是 experiments/{exp} 目录名，EXPERIMENT_ID）")
-    ap.add_argument("--sizes", default="256,512,1024", help="矩阵尺寸，逗号分隔")
+    ap.add_argument("--sizes", default="256,512,1024", help="N 或 MxNxK，逗号分隔")
     ap.add_argument("--kb", default="0,1", help="知识库消融取值，逗号分隔（1=开 0=关）")
     ap.add_argument("--repeats", type=int, default=3, help="每个条件的重复次数")
     ap.add_argument("--order-seed", type=int, help="按重复轮分块，使用给定种子随机交错条件")

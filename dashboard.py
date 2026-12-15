@@ -20,6 +20,8 @@ import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from gemm_shape import dimensions
+from gemm_shape import key as shape_key
 from result_io import load_result, timing
 
 RESULTS_DIR = "results"
@@ -107,11 +109,12 @@ def collect_results(results_dir: str = RESULTS_DIR) -> dict:
         sizes = []
         timestamps = []
         for path in folder.glob("*.json"):
-            if not path.stem.isdecimal():
+            try:
+                size = shape_key(path.stem)
+            except ValueError:
                 continue
             try:
-                size = int(path.stem)
-                if size < 1 or path.stem != str(size):
+                if path.stem != str(size):
                     continue
                 full = load_result(root, folder.name, size)
             except (ValueError, OSError, RecursionError):
@@ -127,7 +130,7 @@ def collect_results(results_dir: str = RESULTS_DIR) -> dict:
             runs.append({
                 "run_id": folder.name,
                 "timestamp": min(timestamps, default=None),
-                "sizes": sorted(sizes, key=lambda item: item["matrix_size"]),
+                "sizes": sorted(sizes, key=lambda item: dimensions(item["matrix_size"])),
                 "success": all(item["success"] for item in sizes),
             })
     runs.sort(key=lambda r: (r["timestamp"] or "", r["run_id"]))
@@ -252,6 +255,7 @@ const BTCOLORS={compute:"#dc2626",memory:"#2563eb",latency:"#94a3b8"};
 const BTLABEL={compute:"计算",memory:"访存",latency:"延迟/低占用"};
 let DATA=null, RUN=null;
 
+function shapeLabel(n){return typeof n==="number"?n+"×"+n:String(n).replaceAll("x","×");}
 function sizeColor(n){if(SIZECOLORS[n])return SIZECOLORS[n];let h=0;for(const c of String(n))h=(h*31+c.charCodeAt(0))>>>0;return SIZE_PALETTE[h%SIZE_PALETTE.length];}
 function runColor(i){return SIZE_PALETTE[i%SIZE_PALETTE.length];}
 
@@ -392,7 +396,7 @@ function drawTimeChart(sizes,maxAtt){
     const pts=[];
     s.attempts.forEach(a=>{const t=effTime(a);if(t!=null&&a.attempt!=null)pts.push({x:a.attempt,y:t,b:a.bottleneck,self:isSelfReported(a)});});
     const col=sizeColor(s.matrix_size);
-    leg.push({c:col,l:`${s.matrix_size}×${s.matrix_size}`});
+    leg.push({c:col,l:`${shapeLabel(s.matrix_size)}`});
     ctx.lineWidth=2;
     for(let i=0;i<pts.length;i++){
       const p=pts[i];
@@ -452,7 +456,7 @@ function drawSpeedChart(sizes,maxAtt){
     if(!baseA) return;
     const baseT=effTime(baseA);
     const col=sizeColor(s.matrix_size);
-    leg.push({c:col,l:`${s.matrix_size}×${s.matrix_size}`});
+    leg.push({c:col,l:`${shapeLabel(s.matrix_size)}`});
     const pts=[];
     s.attempts.forEach(a=>{if(a.ok){const t=effTime(a);if(t&&a.attempt!=null)pts.push({x:a.attempt,y:baseT/t,self:isSelfReported(a)});}});
     ctx.lineWidth=2;
@@ -538,7 +542,7 @@ function renderTables(sizes){
     const best=s.best_time_sec;
     box.insertAdjacentHTML("beforeend",`
       <div style="margin-bottom:14px">
-        <h3 style="margin:0 0 6px;font-size:14px">${esc(s.matrix_size)}×${esc(s.matrix_size)} 矩阵
+        <h3 style="margin:0 0 6px;font-size:14px">${shapeLabel(s.matrix_size)} 矩阵
           <span style="color:var(--muted);font-weight:400;font-size:12px">
             · 最佳 ${fmtTime(best)}${s.timing_source==="self"?'（自报）':''}（第 ${esc(s.best_attempt)} 轮 · ${esc(s.best_bottleneck||"—")}）
           </span></h3>
@@ -566,7 +570,7 @@ function renderKnowledge(sizes){
       return `${esc(id)} ${cur}→${sug}`;
     }).join("；")||"—";
     return `<tr>
-      <td class="num">${s.matrix_size}×${s.matrix_size}</td>
+      <td class="num">${shapeLabel(s.matrix_size)}</td>
       <td>${s.knowledge_enabled?'<span class="pill ok">开</span>':'<span class="pill latency">关</span>'}</td>
       <td class="num">${k.cards_loaded!=null?k.cards_loaded:"—"}</td>
       <td>${chips(k.retrieved_card_ids)}</td>
@@ -630,7 +634,7 @@ function drawCompareChart(runs){
     ctx.fillText("1e"+e+" s",pad.l-6,y);
   }
   ctx.textAlign="center";ctx.textBaseline="top";
-  sizes.forEach(sz=>ctx.fillText(`${sz}×${sz}`,px(sz),h-pad.b+6));
+  sizes.forEach(sz=>ctx.fillText(`${shapeLabel(sz)}`,px(sz),h-pad.b+6));
   ctx.save();ctx.translate(14,h/2);ctx.rotate(-Math.PI/2);
   ctx.textAlign="center";ctx.fillText("耗时 (s, log)",0,0);ctx.restore();
 
@@ -661,7 +665,7 @@ function renderCompareTable(runs){
       const sp=(m&&bm)?(bm/m):null;
       return `<td class="num">${fmtTime(m)}${sp!=null?`<br><small style="color:var(--muted)">${sp.toFixed(2)}×</small>`:""}</td>`;
     }).join("");
-    return `<tr><td class="num">${sz}×${sz}</td>${cells}</tr>`;
+    return `<tr><td class="num">${shapeLabel(sz)}</td>${cells}</tr>`;
   }).join("");
   box.innerHTML=`<table><thead><tr><th class="num">尺寸</th>${runs.map((r,i)=>`<th class="num">${esc(runLabel(r))}${i===0?"（基线）":""}</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table>`;
 }

@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from eval_logic import valid_duration, validate_id
+from gemm_shape import key as shape_key
 
 
 @contextmanager
@@ -28,7 +29,7 @@ def atomic_text(path):
 def load_result(root, run_id, size):
     """兼容早期无 schema_version 的结果。拒绝串号和结构损坏的记录。"""
     folder = Path(root) / validate_id(run_id)
-    path = folder / f"{int(size)}.json"
+    path = folder / f"{shape_key(size)}.json"
     if folder.is_symlink() or path.is_symlink() or not path.is_file():
         raise ValueError("结果缺失或路径异常")
     with path.open(encoding="utf-8") as stream:

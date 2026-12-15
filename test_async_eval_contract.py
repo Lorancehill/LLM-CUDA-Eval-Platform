@@ -12,7 +12,7 @@ from unittest import mock
 import numpy as np
 
 import async_eval
-import validate
+import gemm_checks
 
 REPO = os.path.dirname(os.path.abspath(async_eval.__file__))
 
@@ -43,7 +43,7 @@ def _fake_docker_run(n, times):
 
     async def fake(cmd, container_name, timeout=None):
         counter["n"] += 1
-        ref = validate.reference_matmul(n)
+        ref = np.stack(gemm_checks.prepare(n))
         workdir = cmd[cmd.index("-v") + 1].removesuffix(":/app")
         ref.astype(np.float32).tofile(os.path.join(workdir, f"cuda_output_{n}.bin"))
         return 0, f"Time: {times[counter['n'] - 1]} seconds\n".encode(), b"", False
@@ -154,13 +154,10 @@ def test_main_invalid_sizes_returns_one():
 
 def test_build_prompt_contract():
     prompt = async_eval.build_prompt(256)
-    assert "256*256" in prompt
-    assert "A[i][j] = ((i+j)%10)*0.1f" in prompt
-    assert "Time: xxx seconds" in prompt
-    assert "cuda_output_256.bin" in prompt
-    assert "fwrite(C, sizeof(float), 256*256, fp)" in prompt
+    assert "A[256,256]" in prompt and "launch_gemm" in prompt
+    assert "B[7,13]" in async_eval.build_prompt("17x13x7")
     with_kb = async_eval.build_prompt(256, "[知识库检索结果] X")
-    assert with_kb.index("[知识库检索结果] X") > with_kb.index("cuda_output_256.bin")
+    assert with_kb.index("[知识库检索结果] X") > with_kb.index("launch_gemm")
 
 
 if __name__ == "__main__":

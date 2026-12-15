@@ -18,7 +18,7 @@ import tempfile
 import numpy as np
 
 import async_eval
-import validate
+import gemm_checks
 
 
 class _FakeResponse:
@@ -48,7 +48,7 @@ def _make_fake_docker_run(times, N, fail_attempts=()):
         idx = counter["n"]
         if idx in fail_attempts:
             return 1, b"", b"error: compilation failed", False
-        ref = validate.reference_matmul(N)
+        ref = np.stack(gemm_checks.prepare(N))
         workdir = cmd[cmd.index("-v") + 1].removesuffix(":/app")
         ref.astype(np.float32).tofile(os.path.join(workdir, f"cuda_output_{N}.bin"))
         t = times[idx - 1]

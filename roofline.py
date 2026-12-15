@@ -197,6 +197,17 @@ def _feedback_for(label: str, m: dict[str, Any], feat: dict[str, bool]) -> str :
     )
 
 
+def _shape(N):
+    if isinstance(N, str) and "x" in N:
+        from gemm_shape import dimensions
+        try:
+            return dimensions(N)
+        except ValueError:
+            return None
+    size = _normalize_size(N)
+    return None if size is None else (size,size,size)
+
+
 def roofline_classify(N: object, time_sec: float | None, code: str | None = None) -> tuple[str, str, dict[str, Any]] :
     """
     用 roofline 判据分类瓶颈，返回 (label, feedback, metrics)。
@@ -213,13 +224,15 @@ def roofline_classify(N: object, time_sec: float | None, code: str | None = None
     seconds = _to_finite_seconds(time_sec)
     if seconds is None :
         return "unknown", "无可用计时，无法做 roofline 指纹。", {}
-    size = _normalize_size(N)
+    size = _shape(N)
     if size is None :
         return "unknown", "无效的矩阵尺寸，无法做 roofline 指纹。", {}
 
-    flops = matmul_flops(size)
+    rows,cols,inner = size
+    flops = 2.0*rows*cols*inner
+    ideal_traffic_bytes = 4.0*(rows*inner+inner*cols+rows*cols)
     feat = source_features(code)
-    traffic_bytes = estimate_traffic_bytes(size, feat["has_shared_mem"])
+    traffic_bytes = ideal_traffic_bytes if feat["has_shared_mem"] else 4.0*(flops+rows*cols)
 
     achieved_flops = flops / seconds                # FLOP/s
     achieved_bytes = traffic_bytes / seconds        # byte/s
@@ -243,7 +256,6 @@ def roofline_classify(N: object, time_sec: float | None, code: str | None = None
     memory_utilization = _clamp01(memory_utilization)
 
     # roofline 效率：理想下界（算力/带宽取 max）÷ 实测耗时；与实现无关，回答"离理论上限多远"。
-    ideal_traffic_bytes = _ideal_traffic_bytes(size)
     roofline_bound_sec = max(
         flops / PEAK_FLOPS_FP32,
         ideal_traffic_bytes / (PEAK_BANDWIDTH_GBS * 1e9),
@@ -283,12 +295,13 @@ def roofline_efficiency(N: object, time_sec: float | None) -> float | None :
     尺寸/耗时无效返回 None；结果夹到 [0,1]（峰值参数保守或 L2 复用时可能 >1，夹到 1.0）。
     """
     seconds = _to_finite_seconds(time_sec)
-    size = _normalize_size(N)
+    size = _shape(N)
     if seconds is None or size is None :
         return None
 
-    flops = matmul_flops(size)
-    ideal_traffic_bytes = _ideal_traffic_bytes(size)
+    rows,cols,inner = size
+    flops = 2.0*rows*cols*inner
+    ideal_traffic_bytes = 4.0*(rows*inner+inner*cols+rows*cols)
     bound_sec = max(
         flops / PEAK_FLOPS_FP32,
         ideal_traffic_bytes / (PEAK_BANDWIDTH_GBS * 1e9),

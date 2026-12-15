@@ -6,12 +6,33 @@
 
 ## 核心闭环
 
-1. **生成**：`async_eval.py` 调 DeepSeek API，要求模型输出完整 CUDA 代码。
+1. **生成**：`async_eval.py` 调 DeepSeek API，要求模型输出 matmul 内核和 launch_gemm 启动函数。
 2. **沙箱评测**：`docker run`（`nvidia/cuda:12.8.2-devel-ubuntu22.04`）内 `nvcc -arch=sm_120` 编译并跑 `TIMING_REPEATS` 次取中位数。
 3. **校验**：`validate.py` 与 float64 参考矩阵做按尺寸校准的容差比对。
 4. **画像**：优先宿主 `ncu`（kernel-only 可信计时 + 硬件指标），失败降级 `roofline.py` 的 counter-free 指纹。
 5. **反馈**：`eval_logic.py` 结构化编译错误（行号 + 出错行源码）/ 瓶颈反馈喂回模型继续迭代。
 6. **知识库**：`rag.py` 策略卡检索注入 + 自蒸馏候选卡 + 置信度更新（人工 review 后合并）。
+
+## GEMM v2 与官方对照
+
+方阵仍写 N。矩形写 MxNxK，表示 A[M,K] 乘 B[K,N]，FP32 行主序。支持非整除边界，实际规模受显存、主存、超时和 32 位索引限制。每个候选由平台补充 main，读取三组输入，逐组全矩阵对照 CPU FP64，全部通过方可进入排名。第 1 组沿用原公式，另两组是固定种子的非对称随机输入。validation_errors 按顺序记录超差元素数。新旧协议不能直接合并统计；原始实验保留不动。
+
+~~~bash
+# 仅检查调度
+python run_experiment.py --exp rectangular01 --sizes 512,257x509x127,1x7x3 --kb 0,1 --order-seed 42 --dry-run
+# 生成评测需要 API，默认宿主画像有执行生成代码的风险，建议禁用
+HOST_NCU=0 SIZES=257x509x127 python async_eval.py
+
+# 独立官方基准，无模型调用。方阵必须在此脚本中写三维。
+bash baselines/gemm.sh > timings.csv
+python baselines/summarize_gemm.py timings.csv > summary.csv
+# 可选 CUTLASS，传入含 include/ 的目录
+CUTLASS_ROOT=/path/to/cutlass bash baselines/gemm.sh 512x512x512 > comparison.csv
+# 可选 NCU，传入含 ncu 的目录，只分析预选的 512 内核
+NCU_ROOT=$HOME/.local/nsight-compute/2026.4.0 bash baselines/gemm.sh 512x512x512 > profile.csv
+~~~
+
+基准使用 CUDA 12.8.2 容器、sm_120、cuBLAS pedantic SGEMM、FP64 DGEMM 参考、GPU Event。通用内核网格 y 上限对应 M ≤ 524280。tile8/16/32 前 7 轮选参数，后 14 轮报告中位数。exp1b 的两个历史内核只在 256/512/1024/2048 方阵启用，变更为模板参数和匹配网格。多次调用共享输入缓冲区。通用基准与模型生成路径独立，避免将基准函数作为生成代码执行。
 
 ## 快速开始
 
