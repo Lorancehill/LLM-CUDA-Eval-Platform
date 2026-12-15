@@ -4,11 +4,12 @@ import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
+import tempfile
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
@@ -149,7 +150,7 @@ async def _docker_run(cmd, container_name, timeout = TIMEOUT_SECONDS) :
     """
     try :
         proc = await asyncio.to_thread(
-            subprocess.run, cmd, shell = True, check = False, capture_output = True, timeout = timeout
+            subprocess.run, cmd, check = False, capture_output = True, timeout = timeout
         )
         return proc.returncode, proc.stdout, proc.stderr, False
     except subprocess.TimeoutExpired as e :
@@ -166,13 +167,13 @@ async def _docker_run(cmd, container_name, timeout = TIMEOUT_SECONDS) :
         return None, (e.stdout or b""), (e.stderr or b""), True
 
 
-async def _run_host(cmd_list, timeout) :
+async def _run_host(cmd_list, timeout, *, cwd=None) :
     """
     宿主侧子进程（ncu 等）。返回 (returncode, stdout_bytes, stderr_bytes, timed_out)。
     """
     try :
         proc = await asyncio.to_thread(
-            subprocess.run, cmd_list, check = False, capture_output = True, timeout = timeout
+            subprocess.run, cmd_list, cwd=cwd, check = False, capture_output = True, timeout = timeout
         )
         return proc.returncode, proc.stdout, proc.stderr, False
     except subprocess.TimeoutExpired as e :
@@ -450,10 +451,17 @@ async def _profile_kernel(matrix_size, binary, kernel_name = None) :
     注意：容器编译出的二进制在宿主运行需宿主有对应 CUDA runtime（libcudart）；
     若缺失，ncu 会加载失败，此处优雅降级（上层回落到 roofline proxy）。
     """
-    cmd_list = shlex.split(profiler.build_ncu_cmd(binary, kernel_name, ncu_bin = get_ncu_bin()))
+    if os.getenv("HOST_NCU", "1").lower() in {"0", "false", "off", "no"}:
+        return None
+    cmd_list = shlex.split(profiler.build_ncu_cmd(os.path.basename(binary), kernel_name, ncu_bin = get_ncu_bin()))
     async with gpu_sem :
         try :
-            _, stdout, stderr, _ = await _run_host(cmd_list, NCU_TIMEOUT_SECONDS)
+            rc, stdout, stderr, timed_out = await _run_host(
+                cmd_list, NCU_TIMEOUT_SECONDS, cwd=os.path.dirname(binary) or "."
+            )
+            if timed_out or rc != 0:
+                print(f"[{matrix_size}] ncu 未完成 (rc={rc}, timeout={timed_out})，忽略部分数据")
+                return None
         except Exception as e :
             print(f"[{matrix_size}] ⚠️ ncu 画像失败（宿主异常）: {e}")
             return None
@@ -498,11 +506,11 @@ def _empty_record(out_bin) :
     }
 
 
-def _read_source_context(cu_filename, compile_errors, before = 2, after = 2) :
+def _read_source_context(code, compile_errors, before = 2, after = 2) :
     """
     读出错行附近的 .cu 源码片段（带行号），供自我纠错把出错行喂回模型。
 
-    只取第一条带行号的报错行（line 指 .cu 文件内行号）；读不到文件 / 无行号返回 None，
+    从原始代码提取第一条有行号的错误，无行号时返回 None，
     上层兜底只给报错文本。
     """
     target = None
@@ -512,11 +520,7 @@ def _read_source_context(cu_filename, compile_errors, before = 2, after = 2) :
             break
     if target is None :
         return None
-    try :
-        with open(cu_filename, encoding = "utf-8", errors = "replace") as f :
-            src = f.readlines()
-    except OSError :
-        return None
+    src = code.splitlines()
     lo = max(1, target - before)
     hi = min(len(src), target + after)
     out = []
@@ -526,7 +530,103 @@ def _read_source_context(cu_filename, compile_errors, before = 2, after = 2) :
     return "\n".join(out)
 
 
+def _extract_code(text: str) -> str:
+    fence = re.search(r"```(.*?)```", text, re.DOTALL)
+    if not fence:
+        return text.strip()
+    return re.sub(r"^[ \t]*(?:cpp|c\+\+|cuda|cu|c)[ \t]*\r?\n", "",
+                  fence.group(1).lstrip("\r\n"), flags=re.IGNORECASE).strip()
+
+
+def _docker_command(workdir, name, source, binary):
+    """宿主只传 argv。容器内脚本只使用系统生成的文件名。"""
+    repeats = " && ".join(f"./{binary}" for _ in range(TIMING_REPEATS))
+    return [
+        "docker", "run", "--rm", "--name", name, "--memory=2g", "--cpus=1.0",
+        "--network", "none", "--user", f"{os.getuid()}:{os.getgid()}",
+        "-v", f"{workdir}:/app", "-w", "/app", "--gpus", "all", CUDA_IMAGE,
+        "bash", "-c", f"nvcc -arch=sm_120 {source} -o {binary} && {repeats}",
+    ]
+
+
+def _failure_feedback(record, stdout, stderr):
+    errors = eval_logic.extract_compile_errors(stderr + "\n" + stdout)
+    record.update(compile_errors=errors, compile_stdout_tail=stdout[-300:].strip(),
+                  compile_stderr_tail=stderr[-300:].strip())
+    if record["timed_out"]:
+        kind = "timeout"
+    elif record["returncode"] != 0:
+        kind = "run_failed"
+    else:
+        kind = "no_output" if record["max_diff"] is None else "wrong_result"
+    return eval_logic.build_error_feedback(
+        errors, _read_source_context(record["code"], errors), kind,
+        returncode=record["returncode"], max_diff=record["max_diff"],
+        out_bin=record["out_bin"], timeout=TIMEOUT_SECONDS,
+        stdout_tail=record["compile_stdout_tail"], stderr_tail=record["compile_stderr_tail"],
+    )
+
+
+async def _run_candidate(size, ref, record):
+    """每轮独立工作目录。先验证并保留矩阵快照，再让画像程序重跑二进制。"""
+    number = record["attempt"]
+    source = f"matrix_mul_{size}_attempt{number}.cu"
+    binary = f"test_{size}_attempt{number}"
+    record.update(cu_filename=source, binary=binary)
+    with tempfile.TemporaryDirectory(prefix="cuda-eval-") as tmp:
+        work = Path(tmp)
+        (work / source).write_text(record["code"], encoding="utf-8")
+        name = f"{binary}-{uuid.uuid4().hex[:12]}"
+        cmd = _docker_command(work, name, source, binary)
+        async with gpu_sem:
+            try:
+                rc, stdout, stderr, timeout = await _docker_run(cmd, name)
+            except OSError as exc:
+                rc, stdout, stderr, timeout = None, b"", str(exc).encode(), False
+
+        out = stdout.decode(errors="replace")
+        err = stderr.decode(errors="replace")
+        record.update(returncode=rc, timed_out=timeout)
+        path = work / record["out_bin"]
+        if rc == 0 and not timeout and not path.is_symlink() and path.is_file():
+            try:
+                got = validate.load_matrix(path, size)
+                rtol, atol = validate.default_tolerance(size)
+                record["ok"], record["max_diff"] = validate.matrices_close(ref, got, rtol=rtol, atol=atol)
+            except ValueError as exc:
+                err += f"\n{exc}"
+        if not record["ok"]:
+            record["error_feedback"] = _failure_feedback(record, out, err)
+            return None, None
+
+        record["time_sec"] = eval_logic.parse_time_seconds_median(out)
+        try:
+            if (work / binary).is_symlink():
+                raise ValueError("二进制为符号链接")
+            profile = await _profile_kernel(size, str(work / binary), MATMUL_KERNEL_REGEX)
+        except Exception as exc:
+            print(f"[{size}] 画像异常，降级 roofline proxy：{exc}")
+            profile = None
+        return got, profile
+
+
+def _classify_profile(size, record, profile):
+    if isinstance(profile, dict) and profile:
+        try:
+            label, feedback = profiler.classify_bottleneck(profile)
+            ns = eval_logic.valid_duration(profile.get("gpu__time_duration.sum"))
+            return "ncu", label, feedback, profile, ns / 1e9 if ns else None
+        except Exception as exc:
+            print(f"[{size}] 画像分析失败：{exc}")
+    try:
+        label, feedback, metrics = roofline.roofline_classify(size, record["time_sec"], record["code"])
+    except Exception as exc:
+        label, feedback, metrics = "unknown", f"画像失败（{exc}）", {}
+    return "roofline_proxy", label, feedback, metrics, None
+
+
 async def evaluate_matrix(matrix_size, run_id, env_snapshot) :
+    eval_logic.validate_id(run_id)
     kb = _knowledge_config()
     cards = rag.load_cards(STRATEGY_DIR) if kb["enabled"] else []
     knowledge_warning = None
@@ -593,6 +693,7 @@ async def evaluate_matrix(matrix_size, run_id, env_snapshot) :
     # 用于推断本轮实际应用了哪张卡（applied_cards）并计算加速比（speedup_vs_prev）。
     prev_feats = None            # 上一成功轮的源码特征（roofline.source_features 输出）
     prev_retrieved = []          # 上一轮检索并注入的卡 id（本轮尝试应用的对象）
+    prev_clock = first_clock = None
     prev_time = None             # 上一成功轮的有效耗时（秒）
     first_ok_time = None         # 第一次成功 attempt 的有效耗时（蒸馏 speedup 基准）
     best_source_features = None  # 当前 best 内核的源码特征（蒸馏候选卡指纹）
@@ -629,184 +730,32 @@ async def evaluate_matrix(matrix_size, run_id, env_snapshot) :
         print(f"[{matrix_size}] 🚀 开始第 {attempt + 1} 次生成与评测...")
 
         response, usage, api_err = await _chat_completion(messages)
-        if response is None :
-            record = _empty_record(out_bin)
-            record.update({
-                "attempt": attempt + 1,
-                "error_feedback": f"API 调用失败（{api_err}）",
-            })
-            records.append(record)
-            print(f"[{matrix_size}] ❌ 第 {attempt + 1} 次 API 调用失败，跳过本轮。")
-            continue
-
-        choices = getattr(response, "choices", None) or []
-        if not choices or not getattr(choices[0].message, "content", None) :
-            record = _empty_record(out_bin)
-            record.update({
-                "attempt": attempt + 1,
-                "error_feedback": "API 返回空内容（choices 为空或 content 为空）",
-            })
-            records.append(record)
-            print(f"[{matrix_size}] ❌ 第 {attempt + 1} 次 API 返回空内容，跳过本轮。")
-            continue
-        raw_text = choices[0].message.content or ""
-        model = getattr(response, "model", MODEL_NAME)
-
-        # 正则清洗：先取第一个 ``` 围栏内的内容，再只剥掉「已知语言标签 + 换行」，
-        # 避免把代码首 token（如 __global__）误当语言标签吃掉。
-        fence = re.search(r"```(.*?)```", raw_text, re.DOTALL)
-        if fence :
-            pure_code = fence.group(1).strip("\n")
-            pure_code = re.sub(
-                r"^[ \t]*(?:cpp|CPP|c\+\+|C\+\+|cuda|CUDA|cu|CU|c|C)[ \t]*\r?\n",
-                "", pure_code,
-            )
-            pure_code = pure_code.strip()
-        else :
-            pure_code = raw_text
-
-        # 每轮用独立文件名（attempt 后缀）：避免同名覆盖前面正确且更快的内核源码/二进制
-        cu_filename = f"matrix_mul_{matrix_size}_attempt{attempt + 1}.cu"
-        binary = f"test_{matrix_size}_attempt{attempt + 1}"
-
-        with open(cu_filename, "w") as f :
-            f.write(pure_code)
-        print(f"[{matrix_size}] ✅ 代码已写入 {cu_filename}，准备送入沙箱测试...")
-
-        # 清理上次的输出，避免读到过期矩阵
-        if os.path.exists(out_bin) :
-            os.remove(out_bin)
-
-        # 这里加了 --rm 自动清理容器，并执行编译和运行
-        container_name = f"test_{matrix_size}_attempt{attempt + 1}"
-        # 内核计时跑 TIMING_REPEATS 次取中位数（论文口径 3.1.4：抗首轮冷启动/抖动）
-        run_repeats = " && ".join(f"./{binary}" for _ in range(TIMING_REPEATS))
-        cmd = (
-            f"docker run --rm --name {container_name} --memory=2g --cpus=1.0 --network none "
-            f"-v $(pwd):/app --gpus all {CUDA_IMAGE} "
-            f"bash -c 'cd /app && nvcc -arch=sm_120 {cu_filename} -o {binary} && {run_repeats}'"
-        )
-
-        # 异步执行外部命令（GPU 串行，API 并发）
-        async with gpu_sem :
-            try :
-                returncode, stdout, stderr, timed_out = await _docker_run(cmd, container_name)
-            except Exception as e :
-                # docker 二进制缺失 / daemon 未启动等，也作为错误反馈给 DeepSeek
-                print(f"[{matrix_size}] ❌ Docker 启动失败: {e}")
-                returncode, stdout, stderr, timed_out = None, b"", str(e).encode(), False
-
-        stdout_str = stdout.decode(errors = "replace")
-        stderr_str = stderr.decode(errors = "replace")
-
-        # 记录本次 attempt 的内核耗时（秒）；无 'Time:' 输出记 None。
-        # 论文口径：TIMING_REPEATS 次重复取中位数（自报 Time 仅作对照，见 3.1.3）。
-        time_sec = eval_logic.parse_time_seconds_median(stdout_str)
-        timings.append(time_sec)
-        ncu_timings.append(None)  # 成功轮画像后被覆盖为 ncu 可信计时
-
-        # 读取 CUDA 输出矩阵，与 numpy 参考做按尺寸校准的容差校验
-        ok = False
-        max_diff = None
-        if os.path.exists(out_bin) :
-            try :
-                got = validate.load_matrix(out_bin, matrix_size)
-                rtol, atol = validate.default_tolerance(matrix_size)
-                ok, max_diff = validate.matrices_close(ref, got, rtol = rtol, atol = atol)
-            except ValueError as e :
-                print(f"[{matrix_size}] ⚠️ 矩阵读取/校验异常: {e}")
-
+        choices = getattr(response, "choices", None)
+        message = getattr(choices[0], "message", None) if isinstance(choices, (list, tuple)) and choices else None
+        raw_text = getattr(message, "content", None)
+        pure_code = _extract_code(raw_text) if isinstance(raw_text, str) else ""
         record = _empty_record(out_bin)
-        record.update({
-            "attempt": attempt + 1,
-            "ok": ok,
-            "time_sec": time_sec,
-            "max_diff": max_diff,
-            "cu_filename": cu_filename,
-            "binary": binary,
-            "code": pure_code,
-            "timed_out": timed_out,
-            "returncode": returncode,
-            "model": model,
-            "usage": usage,
-        })
-
-        if not ok :
-            print(f"[{matrix_size}] ❌ 第 {attempt + 1} 次评测失败！正在反馈给 AI...")
-            messages.append({"role": "assistant", "content": raw_text})
-
-            err_tail = stderr_str[-300:].strip()
-            out_tail = stdout_str[-300:].strip()
-            record["compile_stdout_tail"] = out_tail
-            record["compile_stderr_tail"] = err_tail
-
-            # 真正的自我纠错：优先结构化编译错误（nvcc/g++/ptxas 行号 + 报错原因）
-            # + 出错行源码上下文，喂回模型；找不到结构化错误时兜底输出尾部 300 字符。
-            compile_errors = eval_logic.extract_compile_errors(stderr_str + "\n" + stdout_str)
-            record["compile_errors"] = compile_errors
-            source_context = _read_source_context(cu_filename, compile_errors)
-
-            if timed_out :
-                kind = "timeout"
-            elif returncode is None or returncode != 0 :
-                kind = "run_failed"
-            elif max_diff is None :
-                kind = "no_output"
-            else :
-                kind = "wrong_result"
-            error_feedback = eval_logic.build_error_feedback(
-                compile_errors, source_context, kind,
-                returncode = returncode, max_diff = max_diff, out_bin = out_bin,
-                timeout = TIMEOUT_SECONDS, stdout_tail = out_tail, stderr_tail = err_tail,
-            )
-            record["error_feedback"] = error_feedback
-            messages.append({"role": "user", "content": error_feedback})
-            # R3：失败轮对上轮注入的卡给负置信度（模型被要求应用但编译/结果失败）
-            if prev_retrieved :
-                accumulate_confidence(prev_retrieved, False, attempt + 1, applied = False)
-            records.append(record)
+        record.update(attempt=attempt + 1, model=getattr(response, "model", None), usage=usage)
+        records.append(record)
+        timings.append(None)
+        ncu_timings.append(None)
+        if not pure_code:
+            record["error_feedback"] = (f"API 调用失败（{api_err}）" if response is None
+                                        else "API 返回空内容或无效代码")
+            print(f"[{matrix_size}] {record['error_feedback']}")
             continue
 
-        print(f"[{matrix_size}] 🎉 第 {attempt + 1} 次评测成功！结果与基准一致（max diff {max_diff:.3g}）。")
-        for line in stdout_str.split('\n'):
-            if "Time:" in line or "耗时" in line :
-                print(f"[{matrix_size}] --- 跑分: {line.strip()}")
+        record["code"] = pure_code
+        got, profile = await _run_candidate(matrix_size, ref, record)
+        if not record["ok"]:
+            messages.extend([{"role": "assistant", "content": raw_text},
+                             {"role": "user", "content": record["error_feedback"]}])
+            if prev_retrieved:
+                accumulate_confidence(prev_retrieved, False, attempt + 1, applied=False)
+            continue
 
-        # 结果正确后画像：优先宿主 ncu，失败降级 roofline proxy（counter-free）。
-        # 画像只是附加证据：任何非预期异常都不应把已经正确的内核判失败（鲁棒性）。
-        try :
-            profile = await _profile_kernel(matrix_size, binary, MATMUL_KERNEL_REGEX)
-            if profile is not None and not isinstance(profile, dict) :
-                profile = None
-        except Exception as e :
-            print(f"[{matrix_size}] ⚠️ 画像异常，降级 roofline proxy：{e}")
-            profile = None
-        label = None
-        feedback = None
-        ncu_time_sec = None
-        source = None
-        metrics = None
-        if profile is not None :
-            source = "ncu"
-            metrics = profile
-            print(f"[{matrix_size}] 📊 ncu 硬件画像：\n{profiler.format_metrics(profile)}")
-            label, feedback = profiler.classify_bottleneck(profile)
-            raw_ncu_ns = profile.get("gpu__time_duration.sum")
-            # 0/负值视为无效（指标缺失或解析异常），避免 best_time=0 污染保优与加速比
-            if raw_ncu_ns is not None and raw_ncu_ns > 0 :
-                ncu_time_sec = raw_ncu_ns / 1e9
-                print(f"[{matrix_size}] ⏱️  ncu 可信计时 {ncu_time_sec:.6f}s（自报 {time_sec if time_sec is not None else 'N/A'}s）")
-        else :
-            # 降级：roofline proxy（不依赖 ncu，今天即可端到端跑通）
-            source = "roofline_proxy"
-            try :
-                label, feedback, metrics = roofline.roofline_classify(
-                    matrix_size, time_sec, pure_code)
-                print(f"[{matrix_size}] 📊 roofline 指纹（counter-free）："
-                      f"{roofline.format_proxy_metrics(metrics)}")
-            except Exception as e :
-                print(f"[{matrix_size}] ⚠️ roofline 降级也失败：{e}")
-                label, feedback, metrics = "unknown", f"画像失败（{e}）", {}
+        time_sec = timings[-1] = record["time_sec"]
+        source, label, feedback, metrics, ncu_time_sec = _classify_profile(matrix_size, record, profile)
         if label not in (None, "unknown"):
             print(f"[{matrix_size}] 🧭 瓶颈分类: {label}（{source}）")
 
@@ -821,7 +770,9 @@ async def evaluate_matrix(matrix_size, run_id, env_snapshot) :
         feats = roofline.source_features(pure_code)
         record["source_features"] = feats
         effective_time = ncu_time_sec if ncu_time_sec is not None else time_sec
-        record["speedup_vs_prev"] = eval_logic.compute_speedup(prev_time, effective_time)
+        clock = "ncu" if ncu_time_sec is not None else "self"
+        if prev_clock == clock:
+            record["speedup_vs_prev"] = eval_logic.compute_speedup(prev_time, effective_time)
 
         # 归因：由上一轮检索卡 + 前后两轮源码特征变化推断本轮实际应用了哪张卡
         applied_cards = []
@@ -851,17 +802,17 @@ async def evaluate_matrix(matrix_size, run_id, env_snapshot) :
 
         # best-so-far 更新：仅当「正确且更快」才更新（更快优先用 ncu 可信计时）
         if first_ok_time is None :
-            first_ok_time = effective_time
-        if eval_logic.should_update_best(best["ok"], best["effective_time"], effective_time) :
+            first_ok_time, first_clock = effective_time, clock
+        if eval_logic.prefer_measurement(best, ncu_time_sec, time_sec) :
             best.update({
                 "ok": True,
                 "attempt": attempt + 1,
-                "cu_filename": cu_filename,
-                "binary": binary,
+                "cu_filename": record["cu_filename"],
+                "binary": record["binary"],
                 "effective_time": effective_time,
                 "self_reported_time": time_sec,
                 "ncu_time_sec": ncu_time_sec,
-                "max_diff": max_diff,
+                "max_diff": record["max_diff"],
                 "bottleneck": label,
                 "profile_source": source,
                 "metrics": metrics,
@@ -869,21 +820,15 @@ async def evaluate_matrix(matrix_size, run_id, env_snapshot) :
             })
             best_source_features = feats
             best_applied_cards = applied_cards
-            # P1（3.3）：best 输出矩阵单独落盘，避免被后续失败轮覆盖根目录 cuda_output_*.bin
-            try :
-                if os.path.exists(out_bin) :
-                    run_dir = os.path.join(RESULTS_DIR, str(run_id))
-                    os.makedirs(run_dir, exist_ok = True)
-                    shutil.copyfile(out_bin, os.path.join(run_dir, f"{matrix_size}_best.bin"))
-            except Exception as e :
-                print(f"[{matrix_size}] ⚠️ best 输出矩阵落盘失败（不影响评测）：{e}")
+            run_dir = Path(RESULTS_DIR) / run_id
+            run_dir.mkdir(parents=True, exist_ok=True)
+            got.tofile(run_dir / f"{matrix_size}_best.bin")
             if best["effective_time"] is not None :
                 print(f"[{matrix_size}] ✅ 更新最优：attempt {attempt + 1}，耗时 {best['effective_time']:.6f}s")
             else :
                 print(f"[{matrix_size}] ✅ 记录首个正确结果：attempt {attempt + 1}")
 
-        records.append(record)
-
+        prev_clock = clock
         # 更新下一轮归因所用的「上一成功轮」状态
         prev_feats = feats
         prev_retrieved = [h["card"]["id"] for h in fb_hits]
@@ -910,7 +855,9 @@ async def evaluate_matrix(matrix_size, run_id, env_snapshot) :
     knowledge_updates_applied = {}
     if kb["enabled"] :
         # 蒸馏判断：best 比第一次成功 attempt 更快（speedup>1）才可能产出新知识。
-        speedup = eval_logic.compute_speedup(first_ok_time, best["effective_time"]) if best["ok"] else None
+        best_clock = "ncu" if best["ncu_time_sec"] is not None else "self"
+        speedup = (eval_logic.compute_speedup(first_ok_time, best["effective_time"])
+                   if best["ok"] and first_clock == best_clock else None)
         distill_candidate = None
         if speedup is not None and speedup > 1.0 :
             if best_applied_cards :
@@ -991,11 +938,8 @@ async def evaluate_matrix(matrix_size, run_id, env_snapshot) :
         env_snapshot = env_snapshot,
         knowledge = knowledge,
     )
-    try :
-        path, index_path = eval_logic.persist_result(payload, RESULTS_DIR)
-        print(f"[{matrix_size}] 📁 证据链已落盘：{path}（索引 {index_path}）")
-    except Exception as e :
-        print(f"[{matrix_size}] ⚠️ 结果落盘失败（不影响评测）：{e}")
+    path, index_path = eval_logic.persist_result(payload, RESULTS_DIR)
+    print(f"[{matrix_size}] 证据链已落盘：{path}（索引 {index_path}）")
 
     if best["ok"] :
         if best["effective_time"] is not None :
@@ -1015,10 +959,10 @@ async def main() :
     except ValueError :
         print("[启动] ❌ SIZES 环境变量不是合法整数列表，退出。")
         return 1
-    # 保序去重：SIZES=512,512 若并发跑同一尺寸，会写同名 .cu/.bin/{N}.json 互相覆盖。
+    # 保序去重，避免并发写同一份尺寸结果。
     sizes = list(dict.fromkeys(size for size in parsed if size > 0))
-    if not sizes :
-        print("[启动] ❌ SIZES 为空或全为非正数，退出。")
+    if not sizes or any(size <= 0 for size in parsed):
+        print("[启动] ❌ SIZES 为空或含非正数，退出。")
         return 1
 
     print("================ 开始并发评测 ================")
@@ -1033,10 +977,16 @@ async def main() :
     run_id = os.getenv("RUN_ID") or (
         datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     )
+    try:
+        eval_logic.validate_id(run_id)
+        (Path(RESULTS_DIR) / run_id).mkdir(parents=True, exist_ok=False)
+    except (ValueError, OSError) as exc:
+        print(f"[启动] {exc}")
+        return 1
     env_snapshot = collect_env_snapshot()
     print(f"[run] run_id={run_id}")
 
-    # 使用 asyncio.gather 让这 3 个任务同时起飞；return_exceptions 保证单尺寸异常不毁掉整批
+    # 一个尺寸抛出异常时，其他尺寸仍可完成并保存记录。
     tasks = [evaluate_matrix(size, run_id, env_snapshot) for size in sizes]
     results = await asyncio.gather(*tasks, return_exceptions = True)
     for size, res in zip(sizes, results) :
@@ -1068,7 +1018,9 @@ async def main() :
     print("==============================================================")
     print("================ 评测全部结束 ================")
 
-    # 任何尺寸异常/失败都记为整批失败，供批跑脚本按退出码重试（P0-3）
+    # 区分执行异常与正常评测失败，避免批跑器重抽负样本。
+    if any(isinstance(res, Exception) for res in results):
+        return 2
     all_ok = True
     for res in results :
         if isinstance(res, Exception) or not (res and res[0]) :

@@ -212,7 +212,8 @@ def _fake_client(responses):
 def _fake_docker_run(n):
     async def fake(cmd, container_name, timeout=None):
         ref = validate.reference_matmul(n)
-        ref.astype(np.float32).tofile(f"cuda_output_{n}.bin")
+        workdir = cmd[cmd.index("-v") + 1].removesuffix(":/app")
+        ref.astype(np.float32).tofile(os.path.join(workdir, f"cuda_output_{n}.bin"))
         return 0, b"Time: 0.5 seconds\n", b"", False
 
     return fake

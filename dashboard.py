@@ -7,7 +7,7 @@
     python dashboard.py              # 默认 http://127.0.0.1:8000
     python dashboard.py --port 9000  # 指定端口
 
-数据来源：results/index.jsonl + results/{run_id}/{size}.json（async_eval.py 落盘的
+数据来源：results/{run_id}/{size}.json（async_eval.py 落盘的
 results schema v2）。结果目录为空时看板显示「暂无评测数据」，不报错。
 """
 
@@ -15,8 +15,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from result_io import load_result, timing
 
 RESULTS_DIR = "results"
 DEFAULT_PORT = 8000
@@ -34,13 +38,13 @@ def _num(v):
         return None
     try:
         f = float(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    return None if f != f else f
+    return f if math.isfinite(f) else None
 
 
 def _clean_record(r: dict) -> dict:
-    m = r.get("metrics") or {}
+    m = r["metrics"] if isinstance(r.get("metrics"), dict) else {}
     return {
         "attempt": r.get("attempt"),
         "ok": bool(r.get("ok")),
@@ -54,7 +58,7 @@ def _clean_record(r: dict) -> dict:
         "l2": _num(m.get(_M_L2)),
         "speedup_vs_prev": _num(r.get("speedup_vs_prev")),
         "model": r.get("model"),
-        "tokens": (r.get("usage") or {}).get("total_tokens"),
+        "tokens": r["usage"].get("total_tokens") if isinstance(r.get("usage"), dict) else None,
         "error_feedback": r.get("error_feedback"),
         "source_features": r.get("source_features"),
         "applied_cards": r.get("applied_cards") or [],
@@ -65,12 +69,7 @@ def _clean_record(r: dict) -> dict:
 def _size_entry_from_full(full: dict, size) -> dict:
     """从某个尺寸的完整落盘 json 构造看板 size_entry（含知识库与计时口径）。"""
     best = (full or {}).get("best") or {}
-    best_ncu = _num(best.get("ncu_time_sec"))
-    timing_source = "ncu" if best_ncu is not None else None
-    if best_ncu is None:
-        best_ncu = _num(best.get("effective_time"))
-        if best_ncu is not None:
-            timing_source = "self"
+    best_ncu, timing_source = timing(best, "effective_time")
     knowledge = (full or {}).get("knowledge") or {}
     env = (full or {}).get("env") or {}
     return {
@@ -97,112 +96,48 @@ def _size_entry_from_full(full: dict, size) -> dict:
     }
 
 
-def _load_full(results_dir: str, run_id: str, size) -> dict | None:
-    full_path = os.path.join(results_dir, str(run_id), f"{size}.json")
-    if not os.path.isfile(full_path):
-        return None
-    try:
-        with open(full_path, encoding="utf-8") as g:
-            return json.load(g)
-    except (json.JSONDecodeError, OSError):
-        return None
-
-
-def _scan_run_files(results_dir: str) -> list[tuple[str, int, str]]:
-    """index.jsonl 缺失时的兜底：扫描 results/*/*.json，目录名当 run_id、文件名当尺寸。"""
-    rows: list[tuple[str, int, str]] = []
-    if not os.path.isdir(results_dir):
-        return rows
-    for run_id in sorted(os.listdir(results_dir)):
-        run_dir = os.path.join(results_dir, run_id)
-        if not os.path.isdir(run_dir):
-            continue
-        for fn in sorted(os.listdir(run_dir)):
-            if not fn.endswith(".json"):
-                continue
-            stem = fn[:-5]
-            try:
-                size = int(stem)
-            except ValueError:
-                continue
-            rows.append((run_id, size, os.path.join(run_dir, fn)))
-    return rows
-
-
 def collect_results(results_dir: str = RESULTS_DIR) -> dict:
-    """把 results/ 全部落盘聚合为看板所需结构（纯函数，便于离线单测）。
-
-    返回：
-      {
-        "env": {…} 或 None,
-        "generated_at": iso,
-        "runs": [ {run_id, timestamp, success, sizes: [size_entry, ...]}, ... ]  # 按时间升序
-      }
-    """
-    index_path = os.path.join(results_dir, "index.jsonl")
-    runs_map: dict[str, dict] = {}
+    """每个尺寸的 JSON 为事实来源。索引可能中断、重复或滞后，不用它决定可见性。"""
+    root = Path(results_dir)
+    runs = []
     env = None
-    seen: set[tuple] = set()
-
-    def add(run_id: str, size, timestamp, full):
-        nonlocal env
-        if not run_id or size is None:
-            return
-        try:
-            size = int(size)
-        except (TypeError, ValueError):
-            return
-        key = (run_id, size)
-        if key in seen:
-            return
-        seen.add(key)
-        entry = runs_map.setdefault(
-            run_id,
-            {"run_id": run_id, "timestamp": timestamp, "sizes": []},
-        )
-        entry["sizes"].append(_size_entry_from_full(full, size))
-        if env is None and (full or {}).get("env"):
-            env = full["env"]
-        if not entry["timestamp"]:
-            entry["timestamp"] = (full or {}).get("timestamp")
-
-    if os.path.isfile(index_path):
-        with open(index_path, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    row = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                run_id = str(row.get("run_id") or "")
-                if not run_id or row.get("matrix_size") is None:
-                    continue
-                add(run_id, row.get("matrix_size"), row.get("timestamp"),
-                    _load_full(results_dir, run_id, row.get("matrix_size")))
-    else:
-        for run_id, size, full_path in _scan_run_files(results_dir):
-            full = None
+    for folder in sorted(root.iterdir()) if root.is_dir() else ():
+        if folder.is_symlink() or not folder.is_dir():
+            continue
+        sizes = []
+        timestamps = []
+        for path in folder.glob("*.json"):
+            if not path.stem.isdecimal():
+                continue
             try:
-                with open(full_path, encoding="utf-8") as g:
-                    full = json.load(g)
-            except (json.JSONDecodeError, OSError):
-                full = None
-            add(run_id, size, (full or {}).get("timestamp"), full)
-
-    runs = sorted(runs_map.values(), key=lambda r: (r.get("timestamp") or "", r["run_id"]))
-    for r in runs:
-        r["sizes"].sort(key=lambda s: s["matrix_size"])
-        # run 级成功 = 至少一个尺寸且全部尺寸成功（与 async_eval 退出码口径一致）
-        r["success"] = bool(r["sizes"]) and all(s["success"] for s in r["sizes"])
+                size = int(path.stem)
+                if size < 1 or path.stem != str(size):
+                    continue
+                full = load_result(root, folder.name, size)
+            except (ValueError, OSError, RecursionError):
+                # 文件损坏也保留失败尺寸，避免把部分失败统计为完全成功。
+                full = {}
+            sizes.append(_size_entry_from_full(full, size))
+            if env is None and full.get("env"):
+                env = full["env"]
+            ts = full.get("timestamp")
+            if isinstance(ts, str) and ts:
+                timestamps.append(ts)
+        if sizes:
+            runs.append({
+                "run_id": folder.name,
+                "timestamp": min(timestamps, default=None),
+                "sizes": sorted(sizes, key=lambda item: item["matrix_size"]),
+                "success": all(item["success"] for item in sizes),
+            })
+    runs.sort(key=lambda r: (r["timestamp"] or "", r["run_id"]))
     return {"env": env, "generated_at": _now_iso(), "runs": runs}
 
 
 def _now_iso():
     from datetime import datetime, timezone
 
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(timezone.utc).isoformat()  # noqa: UP017 - Python 3.10
 
 
 HTML = r"""<!doctype html>
@@ -308,7 +243,7 @@ footer{padding:16px 28px;color:var(--muted);font-size:12px}
 
   <div class="panel"><h2>逐轮明细</h2><div id="tables"></div></div>
 </main>
-<footer>数据源：results/index.jsonl + results/{run_id}/{size}.json（schema v2） · 零外部依赖 · 由 dashboard.py 生成</footer>
+<footer>数据源：results/{run_id}/{size}.json（schema v2） · 零外部依赖 · 由 dashboard.py 生成</footer>
 
 <script>
 const SIZECOLORS={256:"#2563eb",512:"#16a34a",1024:"#d97706",2048:"#9333ea"};

@@ -44,7 +44,8 @@ def _fake_docker_run(n, times):
     async def fake(cmd, container_name, timeout=None):
         counter["n"] += 1
         ref = validate.reference_matmul(n)
-        ref.astype(np.float32).tofile(f"cuda_output_{n}.bin")
+        workdir = cmd[cmd.index("-v") + 1].removesuffix(":/app")
+        ref.astype(np.float32).tofile(os.path.join(workdir, f"cuda_output_{n}.bin"))
         return 0, f"Time: {times[counter['n'] - 1]} seconds\n".encode(), b"", False
 
     return fake
@@ -88,7 +89,8 @@ def test_sizes_deduplicated_in_main():
     async_eval.collect_env_snapshot = dict
     async_eval.evaluate_matrix = fake_evaluate
     try:
-        with mock.patch.dict(os.environ,
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(async_eval, "RESULTS_DIR", tmp), \
+                mock.patch.dict(os.environ,
                              {"SIZES": "512,512,1024, 512", "RUN_ID": "run-contract"},
                              clear=False):
             rc = asyncio.run(async_eval.main())
@@ -145,7 +147,7 @@ def test_evaluate_matrix_survives_profile_exception():
 
 
 def test_main_invalid_sizes_returns_one():
-    for value in ("bad", "0,-1", ""):
+    for value in ("bad", "0,-1", "16,-1", ""):
         with mock.patch.dict(os.environ, {"SIZES": value}, clear=False):
             assert asyncio.run(async_eval.main()) == 1, value
 

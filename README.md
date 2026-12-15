@@ -27,8 +27,8 @@ python preflight.py
 python async_eval.py
 
 # 正式实验（kb on/off × 3 重复，带实验标签，推荐先 dry-run 验证链路）
-python run_experiment.py --exp exp1 --sizes 256,512,1024 --kb 0,1 --repeats 3 --dry-run
-python run_experiment.py --exp exp1 --sizes 256,512,1024 --kb 0,1 --repeats 3
+python run_experiment.py --exp pilot01 --order-seed 42 --sizes 256,512,1024 --kb 0,1 --repeats 3 --dry-run
+python run_experiment.py --exp pilot01 --order-seed 42 --sizes 256,512,1024 --kb 0,1 --repeats 3
 
 # 可视化看板
 python dashboard.py            # http://127.0.0.1:8000
@@ -61,10 +61,17 @@ python rag.py promote --dry-run
 | `results/` | 证据链落盘（gitignore） |
 | `experiments/` | 批跑归档（gitignore） |
 
+## 批跑结果与故障处理
+
+- 每批选择新 `--exp`。已有 summary.csv 时拒绝覆盖。每完成一个条件的一次重复，原子更新一次汇总。用 `--order-seed 42` 按重复轮交错条件，省略则保留原分组顺序。这个种子只控制调度，不控制模型采样。
+- `ok` 表示全部尺寸成功。完整的负样本记为 `failed` 并归档到 runs/，不会重抽。执行异常或结果缺损时移至 failed/ 并重试一次，连续异常记为 `skipped`，详情见 note 和日志。任一失败或跳过使批跑退出码为 1，参数错误或汇总已存在为 2。
+- `model` 为请求别名，`response_models` 为记录到的返回模型集合。first 是第一次正确尝试，未必是第一轮。首个正确结果和最佳结果的来源分别为 `{尺寸}_first_source`、`{尺寸}_timing_source`。优先保留 NCU 结果，同源才比较耗时和计算加速比。旧数据不会自动重算。
+- 看板直接读取每次运行目录下的尺寸 JSON，索引不完整也能显示。每轮源码保存在 attempts[].code，文件名是临时名称，最佳正确矩阵保存为 `results/{run_id}/{尺寸}_best.bin`。
+
 ## 测试
 
 ```bash
-for f in test_*.py; do python "$f"; done   # 80+ 项单测，全部离线
+for f in test_*.py; do python "$f" || exit 1; done   # 仅运行根目录离线测试
 python -m compileall .
 ```
 

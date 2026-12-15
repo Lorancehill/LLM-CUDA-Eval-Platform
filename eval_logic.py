@@ -1,13 +1,13 @@
 """
 评测纯逻辑：耗时解析、best-so-far 判据、结果落盘（results schema v2）。
 
-从 async_eval 抽出，便于在**不导入 async_eval**（它 import 即创建 API client）的前提下
+从 async_eval 抽出，便于在不导入编排层的前提下
 单测这些逻辑。函数不依赖 GPU / Docker / API。
 
 健壮性约定（v2.1）：解析入口统一容忍 None / bytes / 畸形值，不因脏输入崩溃；数值判据
 统一按「有限浮点」归一化（NaN / ±Inf / 超大整数都视为不可比较）；payload 落盘前做深层
 JSON 净化（任意层级 NaN/Inf → null）；results/{N}.json 用「临时文件 + os.replace」原子
-替换，results/index.jsonl 用 O_APPEND 单次整行追加，避免中断留下半截文件、降低并发交错。
+替换，results/index.jsonl 在 Linux 下通过文件锁协调追加与隔离操作。
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ import math
 import os
 import re
 import tempfile
+from contextlib import contextmanager
 from typing import Any, Literal, TypedDict
 
 SCHEMA_VERSION = 2
@@ -99,13 +100,39 @@ def _json_safe(value: Any) -> Any :
     return value
 
 
+def valid_duration(value: object) -> float | None:
+    """耗时只接受有限正数，避免零耗时或溢出值进入排名。"""
+    if isinstance(value, bool):
+        return None
+    seconds = _to_finite_float(value)
+    return seconds if seconds is not None and seconds > 0 else None
+
+
+def validate_id(value: str) -> str:
+    """实验、条件和运行标识必须是单个文件名，允许中文。"""
+    if not isinstance(value, str) or not re.fullmatch(r"[\w-][\w.-]*", value):
+        raise ValueError(f"非法标识 {value!r}，仅支持字母、数字、下划线、连字符和非首位的点")
+    return value
+
+
+def prefer_measurement(best: dict, ncu_time: float | None, self_time: float | None) -> bool:
+    """已验证结果按 NCU、自报、无计时分层，仅在同一层内比较快慢。"""
+    current_ncu = valid_duration(best.get("ncu_time_sec"))
+    candidate_ncu = valid_duration(ncu_time)
+    if not best.get("ok"):
+        return True
+    if current_ncu is not None or candidate_ncu is not None:
+        return candidate_ncu is not None and (current_ncu is None or candidate_ncu < current_ncu)
+    return should_update_best(True, valid_duration(best.get("effective_time")), valid_duration(self_time))
+
+
 def parse_time_seconds(stdout_str: str | bytes | None) -> float | None :
     """
     从 CUDA 输出解析 'Time: xxx seconds' 中的秒数；无匹配返回 None。
     """
     m = _TIME_RE.search(_coerce_text(stdout_str))
 
-    return float(m.group(1)) if m else None
+    return valid_duration(m.group(1)) if m else None
 
 
 def parse_time_seconds_median(stdout_str: str | bytes | None) -> float | None :
@@ -113,7 +140,8 @@ def parse_time_seconds_median(stdout_str: str | bytes | None) -> float | None :
     解析全部 'Time: xxx seconds' 并返回中位数（论文计时口径：多次重复取中位数，
     抗首轮冷启动/偶发抖动）；无匹配返回 None。
     """
-    vals = [float(m.group(1)) for m in _TIME_RE.finditer(_coerce_text(stdout_str))]
+    vals = [t for m in _TIME_RE.finditer(_coerce_text(stdout_str))
+            if (t := valid_duration(m.group(1))) is not None]
     if not vals :
         return None
 
@@ -122,7 +150,7 @@ def parse_time_seconds_median(stdout_str: str | bytes | None) -> float | None :
     n = len(vals)
     mid = n // 2
 
-    return vals[mid] if n % 2 else (vals[mid - 1] + vals[mid]) / 2.0
+    return vals[mid] if n % 2 else vals[mid - 1] / 2 + vals[mid] / 2
 
 
 def should_update_best(best_ok: bool, best_time: float | None, new_time: float | None) -> bool :
@@ -395,7 +423,10 @@ def write_result_json(payload: dict[str, Any], results_dir: str) -> str :
     except KeyError as exc :
         raise ValueError(f"payload 缺少必需字段：{exc}") from exc
 
-    run_dir = os.path.join(results_dir, str(run_id))
+    validate_id(run_id)
+    if type(matrix_size) is not int or matrix_size < 1:
+        raise ValueError("matrix_size 必须是正整数")
+    run_dir = os.path.join(results_dir, run_id)
     os.makedirs(run_dir, exist_ok = True)
     path = os.path.join(run_dir, f"{matrix_size}.json")
 
@@ -415,11 +446,23 @@ def write_result_json(payload: dict[str, Any], results_dir: str) -> str :
     return path
 
 
+@contextmanager
+def index_lock(results_dir):
+    """在 WSL/Linux 上使用独立锁文件，协调追加与失败隔离的原子替换。"""
+    if os.name != "posix":
+        yield
+        return
+    import fcntl
+    with open(os.path.join(results_dir, ".index.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def append_run_index(payload: dict[str, Any], results_dir: str) -> str :
     """
     向 results/index.jsonl 追加一行 run 汇总，返回索引路径。
 
-    用 O_APPEND + 单次 write（循环写完）追加整行，降低多尺寸并发写 index 的交错风险；
+    与批跑隔离操作共享独立的索引锁，避免并发追加丢失；
     在旧字段基础上新增 schema_version，供看板/分析脚本做版本兼容（旧行无该字段仍可读）。
     """
     if not isinstance(payload, dict) :
@@ -445,14 +488,8 @@ def append_run_index(payload: dict[str, Any], results_dir: str) -> str :
     line = json.dumps(summary, ensure_ascii = False, default = str,
                       allow_nan = False) + "\n"
 
-    fd = os.open(index_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o666)
-    try :
-        data = line.encode("utf-8")
-        while data :   # os.write 可能短写；循环直到整行写完
-            written = os.write(fd, data)
-            data = data[written:]
-    finally :
-        os.close(fd)
+    with index_lock(results_dir), open(index_path, "a", encoding="utf-8") as stream:
+        stream.write(line)
     return index_path
 
 
@@ -474,10 +511,14 @@ __all__ = [
     "build_result_payload",
     "compute_speedup",
     "extract_compile_errors",
+    "index_lock",
     "parse_time_seconds",
     "parse_time_seconds_median",
     "persist_result",
+    "prefer_measurement",
     "sanitize_float",
     "should_update_best",
+    "valid_duration",
+    "validate_id",
     "write_result_json",
 ]

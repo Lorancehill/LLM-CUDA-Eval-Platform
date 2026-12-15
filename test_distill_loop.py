@@ -49,7 +49,8 @@ def _make_fake_docker_run(times, N, fail_attempts=()):
         if idx in fail_attempts:
             return 1, b"", b"error: compilation failed", False
         ref = validate.reference_matmul(N)
-        ref.astype(np.float32).tofile(f"cuda_output_{N}.bin")
+        workdir = cmd[cmd.index("-v") + 1].removesuffix(":/app")
+        ref.astype(np.float32).tofile(os.path.join(workdir, f"cuda_output_{N}.bin"))
         t = times[idx - 1]
         return 0, f"Time: {t} seconds\nC[0][0] = 0.000000".encode(), b"", False
 

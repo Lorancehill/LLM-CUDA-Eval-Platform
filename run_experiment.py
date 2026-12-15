@@ -11,8 +11,8 @@
 - 子进程 stdout+stderr 落 experiments/{exp_id}/logs/{run_id}.log；
 - async_eval 先把结果写进 results/{run_id}/，本脚本再归档（复制）到
   experiments/{exp_id}/runs/{run_id}/；
-- 失败（退出码非 0）重试 1 次，连续失败 2 次标记 skipped 并记录原因，不中断整批；
-- 结束后打印汇总表并写 experiments/{exp_id}/summary.csv。
+- 完整的评测失败计入 failed；缺失结果等执行异常隔离后重试一次，仍异常记 skipped；
+- 每完成一组更新 experiments/{exp_id}/summary.csv。
 """
 
 from __future__ import annotations
@@ -21,10 +21,15 @@ import argparse
 import csv
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
 import uuid
+from pathlib import Path
+
+from eval_logic import index_lock, validate_id
+from result_io import atomic_text, load_result, timing
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ASYNC_EVAL = os.path.join(HERE, "async_eval.py")
@@ -34,43 +39,54 @@ _KB_ON = {"1", "true", "on", "yes"}
 
 
 def _kb_enabled(kb: str) -> bool:
-    """kb 取值 → KNOWLEDGE_ENABLED（1=开，0=关）。"""
-    return kb.strip().lower() in _KB_ON
+    value = kb.strip().lower()
+    if value not in _KB_ON | {"0", "false", "off", "no"}:
+        raise ValueError(f"--kb 未知取值：{kb!r}")
+    return value in _KB_ON
 
 
 def build_cells(args) -> list[dict]:
-    """展开 (kb × repeat) 跑批矩阵。每个 cell 对应一个独立子进程。
-
-    参数非法时抛 ValueError（由 main 统一转成退出码 2），避免空矩阵后续 cells[0] 崩溃。
-    """
-    try:
-        sizes = [int(x) for x in args.sizes.split(",") if x.strip()]
-    except ValueError as e:
-        raise ValueError(f"--sizes 不是合法整数列表：{args.sizes!r}") from e
-    if not sizes or any(s <= 0 for s in sizes):
-        raise ValueError(f"--sizes 必须是非空正整数列表：{args.sizes!r}")
-    kbs = [x for x in args.kb.split(",") if x.strip()]
-    if not kbs:
-        raise ValueError("--kb 不能为空（例如 0,1）")
-    if args.repeats < 1:
-        raise ValueError(f"--repeats 必须 >= 1：{args.repeats}")
+    """验证并展开试验矩阵，避免重复预算和同名 CSV 列。"""
+    experiment = validate_id(getattr(args, "exp", "exp1"))
+    sizes = list(dict.fromkeys(int(x) for x in args.sizes.split(",")))
+    if not sizes or min(sizes) < 1:
+        raise ValueError("--sizes 必须是正整数列表")
+    kbs = [x.strip().lower() for x in args.kb.split(",")]
+    if len({_kb_enabled(k) for k in kbs}) != len(kbs):
+        raise ValueError("--kb 条件重复")
+    if (
+        args.repeats < 1
+        or getattr(args, "run_timeout", 1800) < 1
+        or (getattr(args, "topk", None) is not None and args.topk < 1)
+    ):
+        raise ValueError("--repeats、--run-timeout、--topk 必须是正整数")
     cells = []
     for kb in kbs:
-        cond = f"{args.cond}{kb}"
+        cond = validate_id(f"{args.cond}{kb}")
+        if len(f"{experiment}-{cond}-r{args.repeats}".encode()) > 200:
+            raise ValueError("实验或条件名称过长")
         for repeat in range(1, args.repeats + 1):
-            cells.append({
-                "kb": kb,
-                "condition": cond,
-                "repeat": repeat,
-                "sizes": sizes,
-                "knowledge_enabled": _kb_enabled(kb),
-            })
+            cells.append(
+                {
+                    "kb": kb,
+                    "condition": cond,
+                    "repeat": repeat,
+                    "sizes": sizes,
+                    "knowledge_enabled": _kb_enabled(kb),
+                }
+            )
+    if getattr(args, "order_seed", None) is not None:
+        rng = random.Random(args.order_seed)
+        blocks = [cells[i :: args.repeats] for i in range(args.repeats)]
+        for block in blocks:
+            rng.shuffle(block)
+        return [cell for block in blocks for cell in block]
     return cells
 
 
 def _run_id(exp: str, cond: str, repeat: int) -> str:
     """确定性前缀 + 随机后缀，保证重试不撞目录、仍可肉眼归组。"""
-    return f"{exp}-{cond}-r{repeat}-{uuid.uuid4().hex[:6]}"
+    return f"{exp}-{cond}-r{repeat}-{uuid.uuid4().hex[:12]}"
 
 
 def _child_env(args, cell: dict, run_id: str) -> dict:
@@ -97,79 +113,70 @@ def run_one(args, cell: dict, run_id: str) -> tuple[int, str]:
     log_path = os.path.join(log_dir, f"{run_id}.log")
     cmd = [args.python, ASYNC_EVAL]
     err_tail = ""
-    with open(log_path, "w", encoding="utf-8") as log:
+    with open(log_path, "x", encoding="utf-8") as log:
         try:
             proc = subprocess.run(
-                cmd, cwd=HERE, env=_child_env(args, cell, run_id),
-                stdout=log, stderr=subprocess.STDOUT,
+                cmd,
+                cwd=HERE,
+                env=_child_env(args, cell, run_id),
+                stdout=log,
+                stderr=subprocess.STDOUT,
                 timeout=args.run_timeout,
+                check=False,
             )
             return proc.returncode, ""
         except subprocess.TimeoutExpired:
             err_tail = f"run 超时（>{args.run_timeout}s）"
             log.write(f"\n[run_experiment] {err_tail}\n")
             return 1, err_tail
-        except Exception as e:
+        except (OSError, ValueError) as e:
             err_tail = f"子进程启动失败：{e}"
             log.write(f"\n[run_experiment] {err_tail}\n")
             return 1, err_tail
 
 
-def _join_ids(ids) -> str:
-    """把 id 列表（或 None）压成 ';' 分隔字符串，供 CSV 单单元格落盘。"""
-    if not ids:
-        return ""
-    return ";".join(str(x) for x in ids)
+def _ids(values):
+    return [value for value in values if isinstance(value, str)] if isinstance(values, list) else []
+
+
+def _size_metrics(data):
+    kb = data["knowledge"]
+    attempts = data["attempts"]
+    best, source = timing(data["best"], "effective_time")
+    first = next((a for a in attempts if a.get("ok") is True), {})
+    first_time, first_source = timing(first)
+    applied = {cid for a in attempts for cid in _ids(a.get("applied_cards"))}
+    return {
+        "success": data["success"],
+        "best_sec": best,
+        "first_sec": first_time,
+        "first_source": first_source,
+        "timing_source": source,
+        "cards_loaded": kb.get("cards_loaded"),
+        "applied_cards": ";".join(sorted(applied)),
+        "candidates": ";".join(_ids(kb.get("candidates_created"))),
+    }
 
 
 def read_run_metrics(run_id: str, sizes: list[int]) -> dict:
-    """从 results/{run_id}/{size}.json 读每个尺寸的成功/计时/知识库字段（论文表用）。"""
-    metrics = {"sizes": {}}
+    """每个尺寸独立读取，保留缺失原因，并区分配置别名与逐轮返回的模型。"""
+    metrics = {"sizes": {}, "errors": []}
+    models = set()
     for size in sizes:
-        path = os.path.join(RESULTS_DIR, run_id, f"{size}.json")
-        entry = {
-            "success": None,
-            "best_sec": None,
-            "first_sec": None,
-            "timing_source": None,
-            "cards_loaded": None,
-            "applied_cards": "",
-            "candidates": "",
-        }
-        if os.path.isfile(path):
-            try:
-                with open(path, encoding="utf-8") as f:
-                    data = json.load(f)
-                entry["success"] = bool(data.get("success"))
-                best = data.get("best") or {}
-                entry["best_sec"] = best.get("effective_time")
-                # timing_source：与 dashboard 同口径（ncu 可信计时优先，缺则自报）
-                if best.get("ncu_time_sec") is not None:
-                    entry["timing_source"] = "ncu"
-                elif best.get("effective_time") is not None:
-                    entry["timing_source"] = "self"
-                kb = data.get("knowledge") or {}
-                entry["cards_loaded"] = kb.get("cards_loaded")
-                entry["candidates"] = _join_ids(kb.get("candidates_created"))
-                # 首轮成功耗时 + 应用卡并集（applied_cards 逐 attempt 记在 attempts 里）
-                applied: set[str] = set()
-                for a in data.get("attempts") or []:
-                    if a.get("ok") and entry["first_sec"] is None:
-                        t = a.get("ncu_time_sec")
-                        if t is None:
-                            t = a.get("time_sec")
-                        entry["first_sec"] = t
-                    for cid in a.get("applied_cards") or []:
-                        applied.add(str(cid))
-                entry["applied_cards"] = ";".join(sorted(applied))
-                # 环境快照（代码版本等）只读一次即可（同一 run 内各尺寸一致）
-                env = data.get("env") or {}
-                for k in ("git_commit", "git_dirty", "EXPERIMENT_ID", "CONDITION", "REPEAT"):
-                    if k not in metrics:
-                        metrics[k] = env.get(k)
-            except (json.JSONDecodeError, OSError):
-                pass
-        metrics["sizes"][size] = entry
+        try:
+            data = load_result(RESULTS_DIR, run_id, size)
+            if data["success"] and not data["best"]:
+                raise ValueError("成功结果缺少 best")
+        except (OSError, ValueError, RecursionError) as exc:
+            metrics["errors"].append(f"{size}: {exc}")
+            metrics["sizes"][size] = {"success": None}
+            continue
+        metrics["sizes"][size] = _size_metrics(data)
+        metrics.setdefault("model", data.get("model"))
+        for key in ("git_commit", "git_dirty", "EXPERIMENT_ID", "CONDITION", "REPEAT"):
+            metrics.setdefault(key, data["env"].get(key))
+        models.update(a["model"] for a in data["attempts"] if isinstance(a.get("model"), str))
+    metrics["response_models"] = ";".join(sorted(models))
     return metrics
 
 
@@ -179,7 +186,7 @@ def archive_run(args, run_id: str) -> str | None:
     if not os.path.isdir(src):
         return None
     dst = os.path.join(HERE, "experiments", args.exp, "runs", run_id)
-    shutil.copytree(src, dst, dirs_exist_ok=True)
+    shutil.copytree(src, dst)
     return dst
 
 
@@ -188,22 +195,18 @@ def _prune_index(run_id: str) -> None:
     index_path = os.path.join(RESULTS_DIR, "index.jsonl")
     if not os.path.isfile(index_path):
         return
-    keep: list[str] = []
-    with open(index_path, encoding="utf-8") as f:
+    with (
+        index_lock(RESULTS_DIR),
+        open(index_path, encoding="utf-8", errors="surrogateescape") as f,
+        atomic_text(index_path) as output,
+    ):
         for line in f:
-            line = line.rstrip("\n")
-            if not line.strip():
-                continue
             try:
                 row = json.loads(line)
-            except json.JSONDecodeError:
-                keep.append(line)
-                continue
-            if str(row.get("run_id") or "") != run_id:
-                keep.append(line)
-    with open(index_path, "w", encoding="utf-8") as f:
-        for line in keep:
-            f.write(line + "\n")
+            except (ValueError, RecursionError):
+                row = None
+            if not isinstance(row, dict) or row.get("run_id") != run_id:
+                output.write(line)
 
 
 def _quarantine_run(args, run_id: str) -> str | None:
@@ -211,9 +214,9 @@ def _quarantine_run(args, run_id: str) -> str | None:
 
     返回目标路径；results/ 下无此目录则只剔索引并返回 None。
     """
-    _prune_index(run_id)
     src = os.path.join(RESULTS_DIR, run_id)
     if not os.path.isdir(src):
+        _prune_index(run_id)
         return None
     dst_dir = os.path.join(HERE, "experiments", args.exp, "failed")
     os.makedirs(dst_dir, exist_ok=True)
@@ -221,6 +224,7 @@ def _quarantine_run(args, run_id: str) -> str | None:
     if os.path.exists(dst):
         dst = os.path.join(dst_dir, f"{run_id}-{uuid.uuid4().hex[:6]}")
     shutil.move(src, dst)
+    _prune_index(run_id)
     return dst
 
 
@@ -233,15 +237,18 @@ def _fmt_sec(v) -> str:
         return "—"
 
 
-def _summary_row(args, cell: dict, run_id: str, status: str, metrics: dict,
-                 model: str | None, note: str) -> dict:
+def _summary_row(
+    args, cell: dict, run_id: str, status: str, metrics: dict, model: str | None, note: str
+) -> dict:
     row = {
         "exp_id": args.exp,
         "run_id": run_id,
         "condition": cell["condition"],
         "kb": cell["kb"],
         "repeat": cell["repeat"],
-        "model": model or "",
+        "model": metrics.get("model") or model or "",
+        "response_models": metrics["response_models"],
+        "order_seed": args.order_seed,
         "status": status,
         "n_ok": sum(1 for e in metrics["sizes"].values() if e["success"]),
         "n_sizes": len(metrics["sizes"]),
@@ -249,15 +256,55 @@ def _summary_row(args, cell: dict, run_id: str, status: str, metrics: dict,
         "git_dirty": metrics.get("git_dirty"),
     }
     for size, e in metrics["sizes"].items():
-        row[f"best_{size}_sec"] = e["best_sec"]
-        row[f"first_{size}_sec"] = e["first_sec"]
-        row[f"{size}_timing_source"] = e["timing_source"] or ""
-        row[f"{size}_cards_loaded"] = e["cards_loaded"]
-        row[f"{size}_applied_cards"] = e["applied_cards"]
-        row[f"{size}_candidates"] = e["candidates"]
-    if note:
-        row["note"] = note
+        row[f"best_{size}_sec"] = e.get("best_sec")
+        row[f"first_{size}_sec"] = e.get("first_sec")
+        for key in ("timing_source", "first_source", "cards_loaded", "applied_cards", "candidates"):
+            row[f"{size}_{key}"] = e.get(key)
+    row["note"] = note
     return row
+
+
+def run_cell(args, cell):
+    """完整负样本不因退出码 1 被重抽；仅异常执行进入隔离与重试。"""
+    notes = []
+    for attempt in (1, 2):
+        run_id = _run_id(args.exp, cell["condition"], cell["repeat"])
+        print(f"attempt={attempt} run_id={run_id}", flush=True)
+        rc, error = run_one(args, cell, run_id)
+        metrics = read_run_metrics(run_id, cell["sizes"])
+        complete = not metrics["errors"]
+        success = all(e["success"] for e in metrics["sizes"].values())
+        if complete and ((rc == 0 and success) or (rc == 1 and not success)):
+            if archive_run(args, run_id) is None:
+                raise OSError(f"归档时结果目录丢失：{run_id}")
+            status = "ok" if success else "failed"
+            break
+        reason = error or "; ".join(metrics["errors"]) or f"退出码与结果冲突 rc={rc}"
+        notes.append(f"{run_id}: {reason}")
+        _quarantine_run(args, run_id)
+        status = "skipped"
+    return _summary_row(args, cell, run_id, status, metrics, args.model, " | ".join(notes))
+
+
+def run_batch(args, cells):
+    folder = Path(HERE) / "experiments" / args.exp
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "summary.csv"
+    # 排他创建，防止历史汇总被覆盖或两批并发争用同名文件。
+    path.touch(exist_ok=False)
+    rows = []
+    for i, cell in enumerate(cells, 1):
+        print(f"[{i}/{len(cells)}] {cell['condition']} repeat={cell['repeat']}", flush=True)
+        row = run_cell(args, cell)
+        rows.append(row)
+        with atomic_text(path) as f:
+            writer = csv.DictWriter(f, fieldnames=list(row))
+            writer.writeheader()
+            writer.writerows(rows)
+        bests = " | ".join(_fmt_sec(row[f"best_{s}_sec"]) for s in cell["sizes"])
+        print(f"    {row['status']} {row['n_ok']}/{row['n_sizes']}  {bests} {row['note']}", flush=True)
+    print(f"汇总已写：{path}")
+    return int(any(row["status"] != "ok" for row in rows))
 
 
 def main() -> int:
@@ -266,6 +313,7 @@ def main() -> int:
     ap.add_argument("--sizes", default="256,512,1024", help="矩阵尺寸，逗号分隔")
     ap.add_argument("--kb", default="0,1", help="知识库消融取值，逗号分隔（1=开 0=关）")
     ap.add_argument("--repeats", type=int, default=3, help="每个条件的重复次数")
+    ap.add_argument("--order-seed", type=int, help="按重复轮分块，使用给定种子随机交错条件")
     ap.add_argument("--model", default=None, help="MODEL 环境变量（缺省用 async_eval 默认 deepseek-chat）")
     ap.add_argument("--cond", default="kb", help="条件标签前缀（默认 kb，条件名 = 前缀+kb 值，如 kb0/kb1）")
     ap.add_argument("--topk", type=int, default=None, help="KNOWLEDGE_TOPK 覆盖（缺省用 async_eval 默认 3）")
@@ -279,74 +327,29 @@ def main() -> int:
     except ValueError as e:
         print(f"参数错误：{e}", file=sys.stderr)
         return 2
-    print(f"实验 {args.exp}：{len(cells)} 个 run = "
-          f"{len(set(c['kb'] for c in cells))} kb 条件 × {args.repeats} 重复，"
-          f"尺寸 {args.sizes}，模型 {args.model or 'deepseek-chat（默认）'}")
+    print(
+        f"实验 {args.exp}：{len(cells)} 个 run = "
+        f"{len({c['kb'] for c in cells})} kb 条件 × {args.repeats} 重复，"
+        f"尺寸 {args.sizes}，模型 {args.model or '子进程环境/默认配置'}"
+    )
 
     if args.dry_run:
         for i, c in enumerate(cells, 1):
-            print(f"  [{i:2d}] condition={c['condition']} repeat={c['repeat']} "
-                  f"kb={c['kb']} KNOWLEDGE_ENABLED={int(c['knowledge_enabled'])}")
+            print(
+                f"  [{i:2d}] condition={c['condition']} repeat={c['repeat']} "
+                f"kb={c['kb']} KNOWLEDGE_ENABLED={int(c['knowledge_enabled'])}"
+            )
         print("（--dry-run：未执行任何子进程）")
         return 0
 
-    rows = []
-    for i, cell in enumerate(cells, 1):
-        status = "ok"
-        final_run_id = None
-        final_metrics = None
-        note = ""
-        for attempt in (1, 2):
-            run_id = _run_id(args.exp, cell["condition"], cell["repeat"])
-            print(f"[{i}/{len(cells)}] {cell['condition']} repeat={cell['repeat']} "
-                  f"attempt={attempt} run_id={run_id} ...", flush=True)
-            rc, err_tail = run_one(args, cell, run_id)
-            metrics = read_run_metrics(run_id, cell["sizes"])
-            if rc == 0:
-                archive_run(args, run_id)
-                final_run_id, final_metrics, status, note = run_id, metrics, "ok", ""
-                print(f"    ✅ 完成（{sum(1 for e in metrics['sizes'].values() if e['success'])}/"
-                      f"{len(metrics['sizes'])} 尺寸成功）", flush=True)
-                break
-            # 失败 run 立即隔离：移出 results/、归档到 failed/、剔除 index 行，
-            # 避免重试成功后旧 run 被 dashboard 误当正常 run 参与跨 run 对比（P2）。
-            _quarantine_run(args, run_id)
-            if attempt == 1:
-                print(f"    ⚠️ 失败（退出码 {rc}），重试 1 次...", flush=True)
-                continue
-            final_run_id, final_metrics, status = run_id, metrics, "skipped"
-            note = err_tail or f"退出码 {rc}"
-            print(f"    ❌ 连续失败 2 次，标记 skipped（{note}）", flush=True)
-
-        rows.append(_summary_row(args, cell, final_run_id, status, final_metrics,
-                                 args.model, note))
-
-    # 汇总表（控制台）
-    print("\n========== 汇总 ==========")
-    for r in rows:
-        bests = " | ".join(_fmt_sec(r.get(f"best_{s}_sec")) for s in cells[0]["sizes"])
-        print(f"  {r['condition']:<8} r{r['repeat']}  {r['status']:<8} "
-              f"{r['n_ok']}/{r['n_sizes']}  {bests}")
-
-    # summary.csv（动态列：每个尺寸一列 best）
-    exp_dir = os.path.join(HERE, "experiments", args.exp)
-    os.makedirs(exp_dir, exist_ok=True)
-    csv_path = os.path.join(exp_dir, "summary.csv")
-    size_cols = []
-    for s in cells[0]["sizes"]:
-        size_cols += [f"best_{s}_sec", f"first_{s}_sec", f"{s}_timing_source",
-                      f"{s}_cards_loaded", f"{s}_applied_cards", f"{s}_candidates"]
-    fieldnames = ["exp_id", "run_id", "condition", "kb", "repeat", "model", "status",
-                  "n_ok", "n_sizes", "git_commit", "git_dirty"] + size_cols + ["note"]
-    with open(csv_path, "w", encoding="utf-8", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
-        w.writeheader()
-        for r in rows:
-            w.writerow(r)
-    print(f"\n汇总已写：{csv_path}")
-    print(f"结果归档：{os.path.join(exp_dir, 'runs')}")
-    print(f"日志归档：{os.path.join(exp_dir, 'logs')}")
-    return 0
+    try:
+        return run_batch(args, cells)
+    except FileExistsError as exc:
+        print(f"目标已存在，保留原文件，请更换 --exp：{exc.filename}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"实验文件操作失败，停止后续运行：{exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
