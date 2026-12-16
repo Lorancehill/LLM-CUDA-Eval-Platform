@@ -1,0 +1,25 @@
+{
+  "version": "2.1",
+  "tag": "protocol-v2.1-frozen",
+  "date": "2026-12-16",
+  "signed_by": "龙娘 (Codex)",
+  "primary": "C-B",
+  "threshold": 0.8,
+  "K": 3,
+  "q": 0.3,
+  "delta": 0.1,
+  "alpha": 0.05,
+  "policy": "guards",
+  "supplement": "strict",
+  "timing": "paired_event_v2",
+  "reference": "cuBLAS pedantic SGEMM",
+  "planner": {
+    "abc": true,
+    "exp": "preview_v21",
+    "sizes": "512",
+    "repeats": 250,
+    "order_seed": 20261216,
+    "kb": "0,1",
+    "topk": 3
+  }
+}

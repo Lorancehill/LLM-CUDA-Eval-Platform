@@ -50,6 +50,9 @@ def load_result(root, run_id, size):
 
 
 def timing(record, fallback="time_sec"):
+    if record.get("timing_source") in ("paired_event_v1", "paired_event_v2"):
+        value = valid_duration(record.get(fallback))
+        return (value, record["timing_source"]) if value is not None else (None, None)
     ncu = valid_duration(record.get("ncu_time_sec"))
     if ncu is not None:
         return ncu, "ncu"

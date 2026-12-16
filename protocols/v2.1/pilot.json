@@ -1,0 +1,834 @@
+{
+  "shape": 512,
+  "policy": "guards",
+  "K": 3,
+  "timing": "paired_event_v1",
+  "pilot": true,
+  "budget_basis": "fixed_attempts",
+  "bootstrap": {
+    "draws": 10000,
+    "seed": 20261216,
+    "planned_blocks": 20,
+    "aligned_blocks": 20
+  },
+  "comparisons": {
+    "C-B": {
+      "P50": {
+        "n": 20,
+        "left_only": 6,
+        "right_only": 3,
+        "difference": 0.15,
+        "conservative_ci95": [
+          -0.3087276605213001,
+          0.5489782416223248
+        ],
+        "exact_mcnemar_p": 0.5078125
+      },
+      "P80": {
+        "n": 20,
+        "left_only": 1,
+        "right_only": 0,
+        "difference": 0.05,
+        "conservative_ci95": [
+          -0.1961309383350276,
+          0.27932249020359645
+        ],
+        "exact_mcnemar_p": 1.0
+      },
+      "P90": {
+        "n": 20,
+        "left_only": 0,
+        "right_only": 0,
+        "difference": 0.0,
+        "conservative_ci95": [
+          -0.19675967970462604,
+          0.19675967970462604
+        ],
+        "exact_mcnemar_p": 1.0
+      },
+      "P100": {
+        "n": 20,
+        "left_only": 0,
+        "right_only": 0,
+        "difference": 0.0,
+        "conservative_ci95": [
+          -0.19675967970462604,
+          0.19675967970462604
+        ],
+        "exact_mcnemar_p": 1.0
+      }
+    },
+    "B-A": {
+      "P50": {
+        "n": 20,
+        "left_only": 7,
+        "right_only": 0,
+        "difference": 0.35,
+        "conservative_ci95": [
+          -0.06208675624324744,
+          0.6220638346380936
+        ],
+        "exact_mcnemar_p": 0.015625
+      },
+      "P80": {
+        "n": 20,
+        "left_only": 0,
+        "right_only": 0,
+        "difference": 0.0,
+        "conservative_ci95": [
+          -0.19675967970462604,
+          0.19675967970462604
+        ],
+        "exact_mcnemar_p": 1.0
+      },
+      "P90": {
+        "n": 20,
+        "left_only": 0,
+        "right_only": 0,
+        "difference": 0.0,
+        "conservative_ci95": [
+          -0.19675967970462604,
+          0.19675967970462604
+        ],
+        "exact_mcnemar_p": 1.0
+      },
+      "P100": {
+        "n": 20,
+        "left_only": 0,
+        "right_only": 0,
+        "difference": 0.0,
+        "conservative_ci95": [
+          -0.19675967970462604,
+          0.19675967970462604
+        ],
+        "exact_mcnemar_p": 1.0
+      }
+    }
+  },
+  "reference": "cuBLAS pedantic SGEMM",
+  "groups": {
+    "A": {
+      "N": 20,
+      "paired_calls_histogram": {
+        "50": 55
+      },
+      "N_valid": 20,
+      "Q": 0.23489308023975816,
+      "infra": 0,
+      "execution_timeout": 0,
+      "unverified": 0,
+      "unmeasured": 0,
+      "correct": 20,
+      "budget_exhausted": 0,
+      "protocol_rejected": 0,
+      "mean_tokens": 1665.7,
+      "mean_calls": 3.0,
+      "mean_wall": null,
+      "token_curve": [
+        {
+          "limit": 1000,
+          "Q": 0.2018582666716769,
+          "P50": 0.05,
+          "P80": 0.0,
+          "P90": 0.0,
+          "P100": 0.0
+        },
+        {
+          "limit": 2000,
+          "Q": 0.21988596901180904,
+          "P50": 0.05,
+          "P80": 0.0,
+          "P90": 0.0,
+          "P100": 0.0
+        },
+        {
+          "limit": 4000,
+          "Q": 0.2348930802397582,
+          "P50": 0.05,
+          "P80": 0.0,
+          "P90": 0.0,
+          "P100": 0.0
+        },
+        {
+          "limit": 6000,
+          "Q": 0.2348930802397582,
+          "P50": 0.05,
+          "P80": 0.0,
+          "P90": 0.0,
+          "P100": 0.0
+        },
+        {
+          "limit": 8000,
+          "Q": 0.2348930802397582,
+          "P50": 0.05,
+          "P80": 0.0,
+          "P90": 0.0,
+          "P100": 0.0
+        },
+        {
+          "limit": 10000,
+          "Q": 0.2348930802397582,
+          "P50": 0.05,
+          "P80": 0.0,
+          "P90": 0.0,
+          "P100": 0.0
+        },
+        {
+          "limit": 12000,
+          "Q": 0.2348930802397582,
+          "P50": 0.05,
+          "P80": 0.0,
+          "P90": 0.0,
+          "P100": 0.0
+        },
+        {
+          "limit": 16000,
+          "Q": 0.2348930802397582,
+          "P50": 0.05,
+          "P80": 0.0,
+          "P90": 0.0,
+          "P100": 0.0
+        }
+      ],
+      "wall_curve_sec": null,
+      "attempt_curve": [
+        {
+          "limit": 1,
+          "Q": 0.1994714692186514,
+          "P50": 0.05,
+          "P80": 0.0,
+          "P90": 0.0,
+          "P100": 0.0
+        },
+        {
+          "limit": 2,
+          "Q": 0.2147577030380221,
+          "P50": 0.05,
+          "P80": 0.0,
+          "P90": 0.0,
+          "P100": 0.0
+        },
+        {
+          "limit": 3,
+          "Q": 0.2348930802397582,
+          "P50": 0.05,
+          "P80": 0.0,
+          "P90": 0.0,
+          "P100": 0.0
+        }
+      ],
+      "P50": {
+        "hits": 1,
+        "at1": {
+          "hits": 1,
+          "rate": 0.05,
+          "ci95": [
+            0.008881448800795763,
+            0.236131193446735
+          ]
+        },
+        "rate": 0.05,
+        "ci95": [
+          0.008881448800795763,
+          0.236131193446735
+        ],
+        "valid_hits": 1,
+        "valid_ci95": [
+          0.008881448800795763,
+          0.236131193446735
+        ],
+        "valid_rate": 0.05,
+        "tokens_per_success": 33314.0,
+        "tokens_per_success_ci95": [
+          11051.0,
+          "inf"
+        ],
+        "calls_per_success": 60.0,
+        "calls_per_success_ci95": [
+          20.0,
+          "inf"
+        ],
+        "wall_per_success": null,
+        "wall_per_success_ci95": null
+      },
+      "P80": {
+        "hits": 0,
+        "at1": {
+          "hits": 0,
+          "rate": 0.0,
+          "ci95": [
+            0.0,
+            0.1611251580528119
+          ]
+        },
+        "rate": 0.0,
+        "ci95": [
+          0.0,
+          0.1611251580528119
+        ],
+        "valid_hits": 0,
+        "valid_ci95": [
+          0.0,
+          0.1611251580528119
+        ],
+        "valid_rate": 0.0,
+        "tokens_per_success": "inf",
+        "tokens_per_success_ci95": null,
+        "calls_per_success": "inf",
+        "calls_per_success_ci95": null,
+        "wall_per_success": null,
+        "wall_per_success_ci95": null
+      },
+      "P90": {
+        "hits": 0,
+        "at1": {
+          "hits": 0,
+          "rate": 0.0,
+          "ci95": [
+            0.0,
+            0.1611251580528119
+          ]
+        },
+        "rate": 0.0,
+        "ci95": [
+          0.0,
+          0.1611251580528119
+        ],
+        "valid_hits": 0,
+        "valid_ci95": [
+          0.0,
+          0.1611251580528119
+        ],
+        "valid_rate": 0.0,
+        "tokens_per_success": "inf",
+        "tokens_per_success_ci95": null,
+        "calls_per_success": "inf",
+        "calls_per_success_ci95": null,
+        "wall_per_success": null,
+        "wall_per_success_ci95": null
+      },
+      "P100": {
+        "hits": 0,
+        "at1": {
+          "hits": 0,
+          "rate": 0.0,
+          "ci95": [
+            0.0,
+            0.1611251580528119
+          ]
+        },
+        "rate": 0.0,
+        "ci95": [
+          0.0,
+          0.1611251580528119
+        ],
+        "valid_hits": 0,
+        "valid_ci95": [
+          0.0,
+          0.1611251580528119
+        ],
+        "valid_rate": 0.0,
+        "tokens_per_success": "inf",
+        "tokens_per_success_ci95": null,
+        "calls_per_success": "inf",
+        "calls_per_success_ci95": null,
+        "wall_per_success": null,
+        "wall_per_success_ci95": null
+      },
+      "Q_ci95": [
+        0.19610236326758776,
+        0.2939113050012498
+      ],
+      "known_tokens_n": 20,
+      "known_mean_tokens": 1665.7,
+      "known_calls_n": 20,
+      "known_mean_calls": 3.0,
+      "known_wall_n": 0,
+      "known_mean_wall": null
+    },
+    "B": {
+      "N": 20,
+      "paired_calls_histogram": {
+        "50": 46
+      },
+      "N_valid": 20,
+      "Q": 0.46003475301317676,
+      "infra": 0,
+      "execution_timeout": 0,
+      "unverified": 0,
+      "unmeasured": 0,
+      "correct": 19,
+      "budget_exhausted": 0,
+      "protocol_rejected": 0,
+      "mean_tokens": 5915.25,
+      "mean_calls": 3.0,
+      "mean_wall": null,
+      "token_curve": [
+        {
+          "limit": 1000,
+          "Q": 0.16529581896248063,
+          "P50": 0.0,
+          "P80": 0.0,
+          "P90": 0.0,
+          "P100": 0.0
+        },
+        {
+          "limit": 2000,
+          "Q": 0.1817481848332846,
+          "P50": 0.0,
+          "P80": 0.0,
+          "P90": 0.0,
+          "P100": 0.0
+        },
+        {
+          "limit": 4000,
+          "Q": 0.34600563065716883,
+          "P50": 0.2,
+          "P80": 0.0,
+          "P90": 0.0,
+          "P100": 0.0
+        },
+        {
+          "limit": 6000,
+          "Q": 0.40316318495840653,
+          "P50": 0.3,
+          "P80": 0.0,
+          "P90": 0.0,
+          "P100": 0.0
+        },
+        {
+          "limit": 8000,
+          "Q": 0.4600347530131767,
+          "P50": 0.4,
+          "P80": 0.0,
+          "P90": 0.0,
+          "P100": 0.0
+        },
+        {
+          "limit": 10000,
+          "Q": 0.4600347530131767,
+          "P50": 0.4,
+          "P80": 0.0,
+          "P90": 0.0,
+          "P100": 0.0
+        },
+        {
+          "limit": 12000,
+          "Q": 0.4600347530131767,
+          "P50": 0.4,
+          "P80": 0.0,
+          "P90": 0.0,
+          "P100": 0.0
+        },
+        {
+          "limit": 16000,
+          "Q": 0.4600347530131767,
+          "P50": 0.4,
+          "P80": 0.0,
+          "P90": 0.0,
+          "P100": 0.0
+        }
+      ],
+      "wall_curve_sec": null,
+      "attempt_curve": [
+        {
+          "limit": 1,
+          "Q": 0.16529581896248063,
+          "P50": 0.0,
+          "P80": 0.0,
+          "P90": 0.0,
+          "P100": 0.0
+        },
+        {
+          "limit": 2,
+          "Q": 0.3326102741367934,
+          "P50": 0.2,
+          "P80": 0.0,
+          "P90": 0.0,
+          "P100": 0.0
+        },
+        {
+          "limit": 3,
+          "Q": 0.4600347530131767,
+          "P50": 0.4,
+          "P80": 0.0,
+          "P90": 0.0,
+          "P100": 0.0
+        }
+      ],
+      "P50": {
+        "hits": 8,
+        "at1": {
+          "hits": 0,
+          "rate": 0.0,
+          "ci95": [
+            0.0,
+            0.1611251580528119
+          ]
+        },
+        "rate": 0.4,
+        "ci95": [
+          0.2188065323728209,
+          0.6134184992377415
+        ],
+        "valid_hits": 8,
+        "valid_ci95": [
+          0.2188065323728209,
+          0.6134184992377415
+        ],
+        "valid_rate": 0.4,
+        "tokens_per_success": 14788.125,
+        "tokens_per_success_ci95": [
+          9862.166666666666,
+          29138.5
+        ],
+        "calls_per_success": 7.5,
+        "calls_per_success_ci95": [
+          5.0,
+          15.0
+        ],
+        "wall_per_success": null,
+        "wall_per_success_ci95": null
+      },
+      "P80": {
+        "hits": 0,
+        "at1": {
+          "hits": 0,
+          "rate": 0.0,
+          "ci95": [
+            0.0,
+            0.1611251580528119
+          ]
+        },
+        "rate": 0.0,
+        "ci95": [
+          0.0,
+          0.1611251580528119
+        ],
+        "valid_hits": 0,
+        "valid_ci95": [
+          0.0,
+          0.1611251580528119
+        ],
+        "valid_rate": 0.0,
+        "tokens_per_success": "inf",
+        "tokens_per_success_ci95": null,
+        "calls_per_success": "inf",
+        "calls_per_success_ci95": null,
+        "wall_per_success": null,
+        "wall_per_success_ci95": null
+      },
+      "P90": {
+        "hits": 0,
+        "at1": {
+          "hits": 0,
+          "rate": 0.0,
+          "ci95": [
+            0.0,
+            0.1611251580528119
+          ]
+        },
+        "rate": 0.0,
+        "ci95": [
+          0.0,
+          0.1611251580528119
+        ],
+        "valid_hits": 0,
+        "valid_ci95": [
+          0.0,
+          0.1611251580528119
+        ],
+        "valid_rate": 0.0,
+        "tokens_per_success": "inf",
+        "tokens_per_success_ci95": null,
+        "calls_per_success": "inf",
+        "calls_per_success_ci95": null,
+        "wall_per_success": null,
+        "wall_per_success_ci95": null
+      },
+      "P100": {
+        "hits": 0,
+        "at1": {
+          "hits": 0,
+          "rate": 0.0,
+          "ci95": [
+            0.0,
+            0.1611251580528119
+          ]
+        },
+        "rate": 0.0,
+        "ci95": [
+          0.0,
+          0.1611251580528119
+        ],
+        "valid_hits": 0,
+        "valid_ci95": [
+          0.0,
+          0.1611251580528119
+        ],
+        "valid_rate": 0.0,
+        "tokens_per_success": "inf",
+        "tokens_per_success_ci95": null,
+        "calls_per_success": "inf",
+        "calls_per_success_ci95": null,
+        "wall_per_success": null,
+        "wall_per_success_ci95": null
+      },
+      "Q_ci95": [
+        0.3717109295719878,
+        0.5464857262589524
+      ],
+      "known_tokens_n": 20,
+      "known_mean_tokens": 5915.25,
+      "known_calls_n": 20,
+      "known_mean_calls": 3.0,
+      "known_wall_n": 0,
+      "known_mean_wall": null
+    },
+    "C": {
+      "N": 20,
+      "paired_calls_histogram": {
+        "50": 48
+      },
+      "N_valid": 20,
+      "Q": 0.5015632122771898,
+      "infra": 0,
+      "execution_timeout": 0,
+      "unverified": 0,
+      "unmeasured": 0,
+      "correct": 20,
+      "budget_exhausted": 0,
+      "protocol_rejected": 0,
+      "mean_tokens": 8489.95,
+      "mean_calls": 3.0,
+      "mean_wall": null,
+      "token_curve": [
+        {
+          "limit": 1000,
+          "Q": 0.0,
+          "P50": 0.0,
+          "P80": 0.0,
+          "P90": 0.0,
+          "P100": 0.0
+        },
+        {
+          "limit": 2000,
+          "Q": 0.1787658618754399,
+          "P50": 0.0,
+          "P80": 0.0,
+          "P90": 0.0,
+          "P100": 0.0
+        },
+        {
+          "limit": 4000,
+          "Q": 0.2546417758167082,
+          "P50": 0.0,
+          "P80": 0.0,
+          "P90": 0.0,
+          "P100": 0.0
+        },
+        {
+          "limit": 6000,
+          "Q": 0.3642716790611765,
+          "P50": 0.15,
+          "P80": 0.05,
+          "P90": 0.0,
+          "P100": 0.0
+        },
+        {
+          "limit": 8000,
+          "Q": 0.43844016915802797,
+          "P50": 0.35,
+          "P80": 0.05,
+          "P90": 0.0,
+          "P100": 0.0
+        },
+        {
+          "limit": 10000,
+          "Q": 0.5015632122771898,
+          "P50": 0.55,
+          "P80": 0.05,
+          "P90": 0.0,
+          "P100": 0.0
+        },
+        {
+          "limit": 12000,
+          "Q": 0.5015632122771898,
+          "P50": 0.55,
+          "P80": 0.05,
+          "P90": 0.0,
+          "P100": 0.0
+        },
+        {
+          "limit": 16000,
+          "Q": 0.5015632122771898,
+          "P50": 0.55,
+          "P80": 0.05,
+          "P90": 0.0,
+          "P100": 0.0
+        }
+      ],
+      "wall_curve_sec": null,
+      "attempt_curve": [
+        {
+          "limit": 1,
+          "Q": 0.1787658618754399,
+          "P50": 0.0,
+          "P80": 0.0,
+          "P90": 0.0,
+          "P100": 0.0
+        },
+        {
+          "limit": 2,
+          "Q": 0.3627679822106891,
+          "P50": 0.15,
+          "P80": 0.05,
+          "P90": 0.0,
+          "P100": 0.0
+        },
+        {
+          "limit": 3,
+          "Q": 0.5015632122771898,
+          "P50": 0.55,
+          "P80": 0.05,
+          "P90": 0.0,
+          "P100": 0.0
+        }
+      ],
+      "P50": {
+        "hits": 11,
+        "at1": {
+          "hits": 0,
+          "rate": 0.0,
+          "ci95": [
+            0.0,
+            0.1611251580528119
+          ]
+        },
+        "rate": 0.55,
+        "ci95": [
+          0.3420853424503473,
+          0.7418021417443715
+        ],
+        "valid_hits": 11,
+        "valid_ci95": [
+          0.3420853424503473,
+          0.7418021417443715
+        ],
+        "valid_rate": 0.55,
+        "tokens_per_success": 15436.272727272728,
+        "tokens_per_success_ci95": [
+          11057.666666666666,
+          25774.714285714286
+        ],
+        "calls_per_success": 5.454545454545454,
+        "calls_per_success_ci95": [
+          4.0,
+          8.571428571428571
+        ],
+        "wall_per_success": null,
+        "wall_per_success_ci95": null
+      },
+      "P80": {
+        "hits": 1,
+        "at1": {
+          "hits": 0,
+          "rate": 0.0,
+          "ci95": [
+            0.0,
+            0.1611251580528119
+          ]
+        },
+        "rate": 0.05,
+        "ci95": [
+          0.008881448800795763,
+          0.236131193446735
+        ],
+        "valid_hits": 1,
+        "valid_ci95": [
+          0.008881448800795763,
+          0.236131193446735
+        ],
+        "valid_rate": 0.05,
+        "tokens_per_success": 169799.0,
+        "tokens_per_success_ci95": [
+          55816.333333333336,
+          "inf"
+        ],
+        "calls_per_success": 60.0,
+        "calls_per_success_ci95": [
+          20.0,
+          "inf"
+        ],
+        "wall_per_success": null,
+        "wall_per_success_ci95": null
+      },
+      "P90": {
+        "hits": 0,
+        "at1": {
+          "hits": 0,
+          "rate": 0.0,
+          "ci95": [
+            0.0,
+            0.1611251580528119
+          ]
+        },
+        "rate": 0.0,
+        "ci95": [
+          0.0,
+          0.1611251580528119
+        ],
+        "valid_hits": 0,
+        "valid_ci95": [
+          0.0,
+          0.1611251580528119
+        ],
+        "valid_rate": 0.0,
+        "tokens_per_success": "inf",
+        "tokens_per_success_ci95": null,
+        "calls_per_success": "inf",
+        "calls_per_success_ci95": null,
+        "wall_per_success": null,
+        "wall_per_success_ci95": null
+      },
+      "P100": {
+        "hits": 0,
+        "at1": {
+          "hits": 0,
+          "rate": 0.0,
+          "ci95": [
+            0.0,
+            0.1611251580528119
+          ]
+        },
+        "rate": 0.0,
+        "ci95": [
+          0.0,
+          0.1611251580528119
+        ],
+        "valid_hits": 0,
+        "valid_ci95": [
+          0.0,
+          0.1611251580528119
+        ],
+        "valid_rate": 0.0,
+        "tokens_per_success": "inf",
+        "tokens_per_success_ci95": null,
+        "calls_per_success": "inf",
+        "calls_per_success_ci95": null,
+        "wall_per_success": null,
+        "wall_per_success_ci95": null
+      },
+      "Q_ci95": [
+        0.42789182445373963,
+        0.5706710477811793
+      ],
+      "known_tokens_n": 20,
+      "known_mean_tokens": 8489.95,
+      "known_calls_n": 20,
+      "known_mean_calls": 3.0,
+      "known_wall_n": 0,
+      "known_mean_wall": null
+    }
+  }
+}

@@ -50,6 +50,8 @@ def _clean_record(r: dict) -> dict:
     return {
         "attempt": r.get("attempt"),
         "ok": bool(r.get("ok")),
+        "timing_source": r.get("timing_source"),
+        "paired_ratio": _num(r.get("paired_ratio")),
         "time_sec": _num(r.get("time_sec")),                 # 自报墙钟
         "ncu_time_sec": _num(r.get("ncu_time_sec")),         # 可信 kernel 计时
         "profile_source": r.get("profile_source"),
@@ -266,8 +268,9 @@ function fmtTime(s){
   return (s*1e9).toFixed(0)+" ns";
 }
 function esc(x){return String(x==null?"":x).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));}
+function isPaired(a){return ["paired_event_v1","paired_event_v2"].includes(a.timing_source);}
 function effTime(a){return (a.ncu_time_sec!=null&&a.ncu_time_sec>0)?a.ncu_time_sec:((a.time_sec!=null&&a.time_sec>0)?a.time_sec:null);}
-function isSelfReported(a){return !(a.ncu_time_sec!=null&&a.ncu_time_sec>0)&&(a.time_sec!=null&&a.time_sec>0);}
+function isSelfReported(a){return !isPaired(a)&&!(a.ncu_time_sec!=null&&a.ncu_time_sec>0)&&(a.time_sec!=null&&a.time_sec>0);}
 function firstSuccess(atts){for(const a of atts){if(a.ok&&effTime(a)!=null) return a;}return null;}
 function chips(list){if(!list||!list.length)return "—";return list.map(id=>`<span class="pill latency" title="${esc(id)}">${esc(id)}</span>`).join(" ");}
 
@@ -530,7 +533,7 @@ function renderTables(sizes){
         <td class="num">${a.attempt}</td>
         <td>${a.ok?'<span class="pill ok">✓ 正确</span>':'<span class="pill bad">✗ 错误</span>'}</td>
         <td class="num">${fmtTime(a.ncu_time_sec)}</td>
-        <td class="num">${fmtTime(a.time_sec)}${self?' <span class="pill latency">自报</span>':''}</td>
+        <td class="num">${fmtTime(a.time_sec)}${isPaired(a)&&a.paired_ratio!=null?" · "+(100*a.paired_ratio).toFixed(2)+"%":""}${self?' <span class="pill latency">自报</span>':''}</td>
         <td class="num">${sp!=null?sp.toFixed(2)+"×":"—"}</td>
         <td>${bt?`<span class="pill ${esc(bt)}">${BTLABEL[bt]||esc(bt)}</span>`:"—"}</td>
         <td>${esc(a.model||"")}</td>
@@ -544,11 +547,11 @@ function renderTables(sizes){
       <div style="margin-bottom:14px">
         <h3 style="margin:0 0 6px;font-size:14px">${shapeLabel(s.matrix_size)} 矩阵
           <span style="color:var(--muted);font-weight:400;font-size:12px">
-            · 最佳 ${fmtTime(best)}${s.timing_source==="self"?'（自报）':''}（第 ${esc(s.best_attempt)} 轮 · ${esc(s.best_bottleneck||"—")}）
+            · 最佳 ${fmtTime(best)}${s.timing_source==="self"?'（自报）':isPaired(s)?'（配对 Event）':''}（第 ${esc(s.best_attempt)} 轮 · ${esc(s.best_bottleneck||"—")}）
           </span></h3>
         <table>
           <thead><tr>
-            <th class="num">轮次</th><th>结果</th><th class="num">可信耗时 (ncu)</th><th class="num">自报耗时</th>
+            <th class="num">轮次</th><th>结果</th><th class="num">可信耗时 (ncu)</th><th class="num">Event 耗时 / 配对吞吐</th>
             <th class="num">加速比</th><th>瓶颈</th><th>实际模型</th><th class="num">tokens</th>
             <th>应用卡</th><th>检索卡</th>
           </tr></thead><tbody>${rows}</tbody>
@@ -690,14 +693,14 @@ function download(name,blob){
 
 function exportCSV(){
   if(!RUN)return;
-  const rows=[["run_id","matrix_size","attempt","ok","ncu_time_sec","self_time_sec","speedup_vs_first","bottleneck","model","tokens","applied_cards","retrieved_card_ids"]];
+  const rows=[["run_id","matrix_size","attempt","ok","ncu_time_sec","self_time_sec","paired_time_sec","paired_ratio","timing_source","speedup_vs_first","bottleneck","model","tokens","applied_cards","retrieved_card_ids"]];
   RUN.sizes.forEach(s=>{
     const base=firstSuccess(s.attempts);
     const baseT=base?effTime(base):null;
     s.attempts.forEach(a=>{
       const t=effTime(a);
       rows.push([RUN.run_id,s.matrix_size,a.attempt,a.ok?"1":"0",
-        a.ncu_time_sec??"",a.time_sec??"",
+        a.ncu_time_sec??"",isPaired(a)?"":(a.time_sec??""),isPaired(a)?(a.time_sec??""):"",a.paired_ratio??"",a.timing_source??"",
         (a.ok&&t&&baseT)?(baseT/t).toFixed(4):"",
         a.bottleneck||"",a.model||"",a.tokens??"",
         (a.applied_cards||[]).join(";"),(a.retrieved_card_ids||[]).join(";")]);

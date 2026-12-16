@@ -9,6 +9,7 @@ def classify(tool, rc, text, timed_out=False):
     """A process exit code alone cannot distinguish tool failure from a finding."""
     diagnostic = "\n".join(
         line for line in text.splitlines() if line.startswith("=========")
+        and not re.search(r"\d+ errors? were not printed", line)
     )
     summary = re.findall(
         r"(?:ERROR|RACECHECK) SUMMARY:\s*(\d+)\s+(?:errors?|hazards?)\b", diagnostic
@@ -20,7 +21,7 @@ def classify(tool, rc, text, timed_out=False):
         r"target application did not terminate|injection failed|permission denied|"
         r"No CUDA-capable device|failed to connect|could not initialize",
         text,
-        re.I,
+        re.IGNORECASE,
     ):
         status = "unavailable"
     elif len(summary) != 1:
@@ -34,13 +35,13 @@ def classify(tool, rc, text, timed_out=False):
         }
         status = (
             "finding"
-            if re.search(signatures[tool], diagnostic, re.I)
+            if re.search(signatures[tool], diagnostic, re.IGNORECASE)
             else "inconclusive"
         )
     elif rc == 0 and not re.search(
         r"========= (?:Error:|Warning:|Target application returned an error)",
         diagnostic,
-        re.I,
+        re.IGNORECASE,
     ):
         status = "pass"
     else:

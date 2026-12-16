@@ -61,18 +61,22 @@ def build_cells(args) -> list[dict]:
     ):
         raise ValueError("--repeats、--run-timeout、--topk 必须是正整数")
     cells = []
-    for kb in kbs:
-        cond = validate_id(f"{args.cond}{kb}")
+    abc = getattr(args, "abc", False)
+    if abc and getattr(args, "order_seed", None) is None:
+        raise ValueError("--abc requires --order-seed")
+    for kb in ("A","B","C") if abc else kbs:
+        cond = kb if abc else validate_id(f"{args.cond}{kb}")
         if len(f"{experiment}-{cond}-r{args.repeats}".encode()) > 200:
             raise ValueError("实验或条件名称过长")
         for repeat in range(1, args.repeats + 1):
             cells.append(
                 {
-                    "kb": kb,
+                    "kb": str(int(kb=="C")) if abc else kb,
+                    **({"feedback": kb!="A"} if abc else {}),
                     "condition": cond,
                     "repeat": repeat,
                     "sizes": sizes,
-                    "knowledge_enabled": _kb_enabled(kb),
+                    "knowledge_enabled": kb=="C" if abc else _kb_enabled(kb),
                 }
             )
     if getattr(args, "order_seed", None) is not None:
@@ -91,6 +95,8 @@ def _run_id(exp: str, cond: str, repeat: int) -> str:
 
 def _child_env(args, cell: dict, run_id: str) -> dict:
     env = os.environ.copy()
+    if "feedback" in cell:
+        env.update(FEEDBACK_ENABLED=str(int(cell["feedback"])), PAIRED_EVENTS="1", ABC_PARENT_TIMEOUT=str(getattr(args,"run_timeout",1800)))
     env["EXPERIMENT_ID"] = args.exp
     env["CONDITION"] = cell["condition"]
     env["REPEAT"] = str(cell["repeat"])
@@ -151,6 +157,8 @@ def _size_metrics(data):
     first_time, first_source = timing(first)
     applied = {cid for a in attempts for cid in _ids(a.get("applied_cards"))}
     return {
+        "attempts_used": data.get("attempts_used", len(attempts)),
+        "stop_reason": data.get("stop_reason"),
         "success": data["success"],
         "l3_incomplete": any(
             isinstance(a.get("l3"), dict)
@@ -279,6 +287,7 @@ def _summary_row(
         row[f"best_{size}_sec"] = e.get("best_sec")
         row[f"first_{size}_sec"] = e.get("first_sec")
         for key in (
+            "attempts_used", "stop_reason",
             "l3_best",
             "l3_last",
             "timing_source",
@@ -295,7 +304,7 @@ def _summary_row(
 def run_cell(args, cell):
     """完整负样本不因退出码 1 被重抽；仅异常执行进入隔离与重试。"""
     notes = []
-    for attempt in (1, 2):
+    for attempt in ((1,) if "feedback" in cell else (1, 2)):
         run_id = _run_id(args.exp, cell["condition"], cell["repeat"])
         print(f"attempt={attempt} run_id={run_id}", flush=True)
         rc, error = run_one(args, cell, run_id)
@@ -325,6 +334,11 @@ def run_batch(args, cells):
     path = folder / "summary.csv"
     # 排他创建，防止历史汇总被覆盖或两批并发争用同名文件。
     path.touch(exist_ok=False)
+    if getattr(args,"abc",False):
+        with atomic_text(folder/"abc_plan.json") as stream:
+            json.dump({"repeats":args.repeats,"sizes":cells[0]["sizes"],
+                       "order_seed":args.order_seed,
+                       "order":[[c["condition"],c["repeat"]] for c in cells]},stream,indent=2)
     rows = []
     for i, cell in enumerate(cells, 1):
         print(
@@ -353,6 +367,7 @@ def main() -> int:
         default="exp1",
         help="实验 ID（也是 experiments/{exp} 目录名，EXPERIMENT_ID）",
     )
+    ap.add_argument("--abc",action="store_true",help="A 独立 / B 反馈 / C 检索反馈，配对 Event，禁止重抽")
     ap.add_argument("--sizes", default="256,512,1024", help="N 或 MxNxK，逗号分隔")
     ap.add_argument("--kb", default="0,1", help="知识库消融取值，逗号分隔（1=开 0=关）")
     ap.add_argument("--repeats", type=int, default=3, help="每个条件的重复次数")
@@ -393,7 +408,7 @@ def main() -> int:
         return 2
     print(
         f"实验 {args.exp}：{len(cells)} 个 run = "
-        f"{len({c['kb'] for c in cells})} kb 条件 × {args.repeats} 重复，"
+        f"{len({c['condition'] for c in cells})} 条件 × {args.repeats} 重复，"
         f"尺寸 {args.sizes}，模型 {args.model or '子进程环境/默认配置'}"
     )
 
@@ -401,7 +416,7 @@ def main() -> int:
         for i, c in enumerate(cells, 1):
             print(
                 f"  [{i:2d}] condition={c['condition']} repeat={c['repeat']} "
-                f"kb={c['kb']} KNOWLEDGE_ENABLED={int(c['knowledge_enabled'])}"
+                f"kb={c['kb']} FEEDBACK_ENABLED={int(c.get('feedback',True))} KNOWLEDGE_ENABLED={int(c['knowledge_enabled'])}"
             )
         print("（--dry-run：未执行任何子进程）")
         return 0

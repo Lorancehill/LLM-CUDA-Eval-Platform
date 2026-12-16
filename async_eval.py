@@ -7,9 +7,12 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
+from statistics import median
 
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
@@ -49,6 +52,7 @@ def _get_client() :
             )
         client = AsyncOpenAI(
             api_key = api_key,
+            **({"max_retries": 0} if PAIRED else {}),
             base_url = "https://api.deepseek.com",
         )
     return client
@@ -56,6 +60,8 @@ def _get_client() :
 
 # 限制同时最多 1 个任务占用 GPU
 gpu_sem = asyncio.Semaphore(1)
+_api_calls = ContextVar("api_calls", default=0)
+PAIRED = os.getenv("PAIRED_EVENTS") == "1"
 
 
 def _env_int(name: str, default: int) -> int :
@@ -203,16 +209,22 @@ async def _chat_completion(messages) :
     response 为 None 表示 API_RETRIES 次均失败（error 为最后一次异常）。
     """
     last_err = None
-    for attempt in range(1, API_RETRIES + 1):
+    tries = 1 if PAIRED else API_RETRIES
+    for attempt in range(1, tries + 1):
         try :
-            response = await _get_client().chat.completions.create(
+            client_instance = _get_client()
+            _api_calls.set(_api_calls.get() + 1)
+            options = {"max_tokens": 2048, "temperature": 0.7} if PAIRED else {}
+            if PAIRED and MODEL_NAME.lower().startswith("deepseek"):
+                options["extra_body"] = {"thinking": {"type": "disabled"}}
+            response = await client_instance.chat.completions.create(**options,
                 model = MODEL_NAME, messages = messages, timeout = API_TIMEOUT_SECONDS
             )
             return response, _usage_dict(getattr(response, "usage", None)), None
         except Exception as e :
             last_err = e
             print(f"⚠️ API 调用失败（第 {attempt}/{API_RETRIES} 次）：{e}")
-            if attempt < API_RETRIES :
+            if attempt < tries :
                 await asyncio.sleep(2 ** (attempt - 1))  # 1, 2, 4s 退避
     return None, None, last_err
 
@@ -572,6 +584,8 @@ async def _audit(work, source):
 
 def _docker_command(workdir, name, source, binary):
     """宿主只传 argv。容器内脚本只使用系统生成的文件名。"""
+    if PAIRED:
+        return _container(workdir,name,f"nvcc -O3 -arch=sm_120 {source} -lcublas -o {binary} && ./{binary}")
     repeats = " && ".join(f"./{binary}" for _ in range(TIMING_REPEATS))
     return _container(workdir,name,f"nvcc -arch=sm_120 {source} -o {binary} && {repeats}")
 
@@ -594,9 +608,20 @@ def _failure_feedback(record, stdout, stderr):
     )
 
 
+def uses_private_stream(code):
+    """Static protocol gate for common CUDA stream APIs, not a code sandbox."""
+    code = code.replace("\\\n", "")
+    tokens = r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\''
+    stripped = re.sub(tokens, " ", code, flags=re.DOTALL)
+    return bool(re.search(r"\b(?:cudaStreamCreate(?:WithFlags|WithPriority)?|cuStreamCreate(?:WithPriority)?|cudaStreamNonBlocking|cudaStreamPerThread)\b", stripped))
+
+
 async def _run_candidate(size, ref, record):
     """每轮独立工作目录。先验证并保留矩阵快照，再让画像程序重跑二进制。"""
     m,n,k = dimensions(size)
+    if PAIRED and uses_private_stream(record["code"]):
+        record.update(protocol_error="non_default_stream", error_feedback="配对协议仅允许默认流，请去掉自建流。")
+        return None, None
     number = record["attempt"]
     source = f"matrix_mul_{size}_attempt{number}.cu"
     binary = f"test_{size}_attempt{number}"
@@ -609,15 +634,28 @@ async def _run_candidate(size, ref, record):
                    + f'\n#define GEMM_M {m}\n#define GEMM_N {n}\n#define GEMM_K {k}\n'
                    + f'#define GEMM_CASES {len(gemm_checks.CASE_NAMES)}\n'
                    + f'#define GEMM_OUTPUT "{record["out_bin"]}"\n' + driver)
+        if PAIRED:
+            # Strict audit rebuilds without the benchmark or cuBLAS launches.
+            bench = Path(__file__).with_name("paired.cuh").read_text(encoding="utf-8")
+            anchor = "if(fwrite(host,1,sc,output)!=sc)return 5;"
+            if driver.count(anchor) != 1:
+                raise ValueError("unexpected GEMM driver")
+            program = "#include <cublas_v2.h>\n" + program.rsplit(driver,1)[0] + driver.replace(
+                anchor, anchor + "\n#ifndef GEMM_DIRECT\n" + bench + "\n#endif\n")
         (work / source).write_text(program, encoding="utf-8")
         name = f"{binary}-{uuid.uuid4().hex[:12]}"
         cmd = _docker_command(work, name, source, binary)
+        started = time.perf_counter()
         async with gpu_sem:
             try:
+                record["gpu_queue_sec"] = time.perf_counter() - started
                 rc, stdout, stderr, timeout = await _docker_run(cmd, name)
             except OSError as exc:
                 rc, stdout, stderr, timeout = None, b"", str(exc).encode(), False
 
+        record["docker_wall_sec"] = time.perf_counter() - started
+        if rc in (None,125,126,127,81,82,83,84) or timeout:
+            record["infra_error"] = "execution_timeout" if timeout else "docker_or_benchmark"
         out = stdout.decode(errors="replace")
         err = stderr.decode(errors="replace")
         record.update(returncode=rc, timed_out=timeout)
@@ -640,13 +678,40 @@ async def _run_candidate(size, ref, record):
             return None, None
 
         if os.getenv("L3_SANITIZER","0")=="1":
+            started = time.perf_counter()
             reports = await _audit(work,source)
+            record["sanitizer_wall_sec"] = time.perf_counter() - started
             last = reports[-1]
             record["l3"].update(status=last["status"], tools=reports)
             if last["status"]!="pass":
                 record.update(ok=False,error_feedback=f"L3 {last['tool']} {last['status']}: {last['diagnostic']}")
                 return None,None
         record["time_sec"] = eval_logic.parse_time_seconds_median(out)
+        if PAIRED:
+            path = work / "paired.txt"
+            try:
+                if path.is_symlink() or not path.is_file() or path.stat().st_size > 1024:
+                    raise ValueError("invalid samples")
+                samples = [[], []]
+                for line in path.read_text().splitlines():
+                    tag, count, value = line.split()
+                    count = int(count)
+                    if not 2 <= count <= 50 or record.setdefault("paired_calls", count) != count:
+                        raise ValueError("invalid paired_calls")
+                    if tag not in ("0","1") or eval_logic.valid_duration(float(value)) is None:
+                        raise ValueError("invalid sample")
+                    samples[int(tag)].append(float(value))
+                if list(map(len,samples)) != [5,5]:
+                    raise ValueError("incomplete samples")
+                record["paired_us"] = samples
+                record["timing_source"] = "paired_event_v2"
+                record["time_sec"] = median(samples[0]) / 1e6
+                record["paired_ratio"] = median(samples[1]) / median(samples[0])
+            except (OSError, ValueError):
+                record["infra_error"] = "unmeasured"
+                record["time_sec"] = None
+            return got, None
+        started = time.perf_counter()
         try:
             if (work / binary).is_symlink():
                 raise ValueError("二进制为符号链接")
@@ -654,6 +719,7 @@ async def _run_candidate(size, ref, record):
         except Exception as exc:
             print(f"[{size}] 画像异常，降级 roofline proxy：{exc}")
             profile = None
+        record["profile_wall_sec"] = time.perf_counter() - started
         return got, profile
 
 
@@ -674,8 +740,12 @@ def _classify_profile(size, record, profile):
 
 async def evaluate_matrix(matrix_size, run_id, env_snapshot) :
     eval_logic.validate_id(run_id)
+    run_start = time.perf_counter()
+    feedback_enabled = os.getenv("FEEDBACK_ENABLED","1") != "0"
     kb = _knowledge_config()
+    rag_start = time.perf_counter()
     cards = rag.load_cards(STRATEGY_DIR) if kb["enabled"] else []
+    rag_sec = time.perf_counter() - rag_start if kb["enabled"] else 0.0
     knowledge_warning = None
     if kb["enabled"] :
         if not cards :
@@ -698,8 +768,13 @@ async def evaluate_matrix(matrix_size, run_id, env_snapshot) :
     def retrieve_hits(bottleneck = None, source_features = None, ncu_metrics = None) :
         if not kb["enabled"] :
             return []
-        return rag.retrieve(operator_spec, bottleneck = bottleneck, source_features = source_features,
-                            ncu_metrics = ncu_metrics, top_k = kb["top_k"], cards = cards)
+        nonlocal rag_sec
+        started = time.perf_counter()
+        try:
+            return rag.retrieve(operator_spec, bottleneck=bottleneck, source_features=source_features,
+                                ncu_metrics=ncu_metrics, top_k=kb["top_k"], cards=cards)
+        finally:
+            rag_sec += time.perf_counter() - started
 
     # 首轮注入（RAG 设计 §3.3）：尚未画像，仅按算子规格检索该算子族的常用优化手段
     first_hits = retrieve_hits()
@@ -777,13 +852,20 @@ async def evaluate_matrix(matrix_size, run_id, env_snapshot) :
         print(f"\n[{matrix_size}] ==========================================")
         print(f"[{matrix_size}] 🚀 开始第 {attempt + 1} 次生成与评测...")
 
-        response, usage, api_err = await _chat_completion(messages)
+        _api_calls.set(0)
+        api_start = time.perf_counter()
+        response, usage, api_err = await _chat_completion(messages if feedback_enabled else messages[:1])
+        api_wall = time.perf_counter() - api_start
         choices = getattr(response, "choices", None)
         message = getattr(choices[0], "message", None) if isinstance(choices, (list, tuple)) and choices else None
         raw_text = getattr(message, "content", None)
         pure_code = _extract_code(raw_text) if isinstance(raw_text, str) else ""
         record = _empty_record(out_bin)
         record.update(attempt=attempt + 1, model=getattr(response, "model", None), usage=usage)
+        record.update(api_wall_sec=api_wall, api_calls=_api_calls.get())
+        if response is None:
+            record["infra_error"] = "api"
+        record["elapsed_sec"] = time.perf_counter() - run_start
         records.append(record)
         timings.append(None)
         ncu_timings.append(None)
@@ -794,11 +876,16 @@ async def evaluate_matrix(matrix_size, run_id, env_snapshot) :
             continue
 
         record["code"] = pure_code
+        eval_start = time.perf_counter()
         got, profile = await _run_candidate(matrix_size, ref, record)
+        record["eval_wall_sec"] = time.perf_counter() - eval_start
+        record["elapsed_sec"] = time.perf_counter() - run_start
         if not record["ok"]:
             if record.get("l3",{}).get("status") in ("unavailable","timeout","inconclusive") and record["l3"]["tools"]:
                 print(f"[{matrix_size}] L3 检查未完成，停止本尺寸，保留已验证结果。")
                 break
+            if not feedback_enabled:
+                continue
             messages.extend([{"role": "assistant", "content": raw_text},
                              {"role": "user", "content": record["error_feedback"]}])
             if prev_retrieved:
@@ -854,7 +941,13 @@ async def evaluate_matrix(matrix_size, run_id, env_snapshot) :
         # best-so-far 更新：仅当「正确且更快」才更新（更快优先用 ncu 可信计时）
         if first_ok_time is None :
             first_ok_time, first_clock = effective_time, clock
-        if eval_logic.prefer_measurement(best, ncu_time_sec, time_sec) :
+        prefer = eval_logic.prefer_measurement(best, ncu_time_sec, time_sec)
+        if PAIRED:
+            prefer = not best["ok"] or record.get("paired_ratio",0) > best.get("paired_ratio",0)
+        if prefer:
+            if PAIRED:
+                best["paired_ratio"] = record.get("paired_ratio",0)
+                best["timing_source"] = record.get("timing_source")
             best.update({
                 "ok": True,
                 "attempt": attempt + 1,
@@ -886,7 +979,12 @@ async def evaluate_matrix(matrix_size, run_id, env_snapshot) :
         prev_time = effective_time
 
         # 瓶颈识别 → 策略选择 → 自动迭代：memory/compute/latency 三类瓶颈都要接策略继续优化
-        if label in ("memory", "compute", "latency") and attempt + 1 < max_retries :
+        if not feedback_enabled:
+            continue
+        if (PAIRED or label in ("memory", "compute", "latency")) and attempt + 1 < max_retries :
+            feedback = feedback or "请继续优化，保持接口及正确性。"
+            if PAIRED and "paired_ratio" in record:
+                feedback = f"本次配对吞吐为 cuBLAS 的 {record['paired_ratio']:.2%}。"+feedback
             feedback_msg = feedback
             if knowledge_feedback :
                 feedback_msg = feedback + "\n\n" + knowledge_feedback
@@ -990,6 +1088,21 @@ async def evaluate_matrix(matrix_size, run_id, env_snapshot) :
         knowledge = knowledge,
     )
     payload["l3_policy"] = "strict" if os.getenv("L3_SANITIZER","0")=="1" else "guards"
+    payload.update(feedback_enabled=feedback_enabled, max_attempts=max_retries,
+                   wall_time_sec=time.perf_counter()-run_start,
+                   metric_protocol="paired_event_v2" if PAIRED else None)
+    if PAIRED:
+        payload["generation_budget"] = {"K": max_retries, "max_output_per_call": 2048,
+                                        "temperature": 0.7, "retries": 0,
+                                        "thinking": "disabled" if MODEL_NAME.lower().startswith("deepseek") else "default",
+                                        "docker_timeout_sec": TIMEOUT_SECONDS,
+                                        "api_timeout_sec": API_TIMEOUT_SECONDS,
+                                        "parent_timeout_sec": os.getenv("ABC_PARENT_TIMEOUT"),
+                                        "max_total_tokens": None, "max_api_cost": None, "max_wall_sec": None}
+        interrupted = any((a.get("l3") or {}).get("tools") and
+                          a["l3"]["status"] in ("unavailable","timeout","inconclusive") for a in records)
+        payload.update(attempts_used=len(records),budget_exhausted=False,rag_wall_sec=rag_sec,
+                       stop_reason="audit_interrupted" if interrupted else "attempt_limit")
     payload["shape"] = operator_spec["shape"]
     payload["validation"] = {"cases": list(gemm_checks.CASE_NAMES), "seed": gemm_checks.SEED}
     path, index_path = eval_logic.persist_result(payload, RESULTS_DIR)

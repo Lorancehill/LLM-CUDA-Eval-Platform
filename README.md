@@ -1,5 +1,7 @@
 # LLM-CUDA-Eval-Platform
 
+[实验协议 v2.1 冻结版](protocols/v2.1/protocol.md) · `protocol-v2.1-frozen`。在项目根目录执行 `python verify_protocol.py` 可离线核验文件、区组顺序、统计功效与历史数据，无需 API 或 GPU。
+
 让大模型自动生成、评测并迭代优化 CUDA 矩阵乘法内核的闭环平台。目标：验证「LLM + 硬件画像（Nsight Compute）+ RAG 知识库」能否稳定产出超越 naive 实现、甚至接近手写优化的算子代码。
 
 当前阶段：单机 RTX 5060（sm_120）上跑通生成 → 编译 → 运行 → 校验 → 画像 → 反馈 → 再生成的自动迭代闭环，配套批跑 / 预检 / 看板 / 微基准 / 知识库（自蒸馏）。
