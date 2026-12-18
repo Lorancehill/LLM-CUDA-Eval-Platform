@@ -55,10 +55,12 @@ def parse(raw):
     return result
 
 
-async def collect(params, refs, dest):
+async def collect(params, refs, dest, *, size=512):
     import async_eval as ae
     import gemm_checks as gc
+    from gemm_shape import dimensions
 
+    m, n, k = dimensions(size)
     code = variant(params)
     driver = (ROOT / "gemm_driver.cuh").read_bytes()
     if sha256(driver).hexdigest() != DRIVER:
@@ -66,12 +68,12 @@ async def collect(params, refs, dest):
     program = (
         "#include <cuda_runtime.h>\n"
         + code
-        + '\n#define GEMM_M 512\n#define GEMM_N 512\n#define GEMM_K 512\n#define GEMM_CASES 5\n#define GEMM_OUTPUT "out.bin"\n'
+        + f'\n#define GEMM_M {m}\n#define GEMM_N {n}\n#define GEMM_K {k}\n#define GEMM_CASES 5\n#define GEMM_OUTPUT "out.bin"\n'
         + driver.decode()
     )
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        gc.write_inputs(work / "inputs.bin", 512)
+        gc.write_inputs(work / "inputs.bin", size)
         (work / "probe.cu").write_text(program)
         name = "profile-" + uuid.uuid4().hex[:12]
         cmd = ae._container(work, name, "nvcc -O3 -arch=sm_120 probe.cu -o probe")
@@ -88,11 +90,12 @@ async def collect(params, refs, dest):
             file.write(raw)
         if rc != 0 or timeout or "==ERROR==" in raw:
             raise RuntimeError((rc, timeout, raw[-500:], err[-500:]))
-        _, errors, _ = gc.check(work / "out.bin", 512, refs)
+        _, errors, _ = gc.check(work / "out.bin", size, refs)
         if any(errors):
             raise ValueError(errors)
         metrics = parse(raw)
         return {
+            **({"size": size} if size != 512 else {}),
             "params": params,
             "sha": sha256(code.encode()).hexdigest(),
             "metrics": metrics,

@@ -1,4 +1,4 @@
-"""Local 512 GEMM pilot. Only compile variants of a pinned repository fixture."""
+"""Local GEMM pilot. Only compile variants of a pinned repository fixture."""
 
 import asyncio
 import json
@@ -65,12 +65,14 @@ def samples(text, rounds):
     return {"kernel": times[0], "reference": times[1], "calls": counts.pop()}
 
 
-async def measure(params, rounds, refs):
+async def measure(params, rounds, refs, *, size=512):
     if type(rounds) is not int or rounds not in (5, 30):
         raise ValueError("unsupported timing budget")
     import async_eval as ae
     import gemm_checks as gc
+    from gemm_shape import dimensions
 
+    m, n, k = dimensions(size)
     code = variant(params)
     driver = (ROOT / "gemm_driver.cuh").read_text()
     bench = (ROOT / "paired.cuh").read_text()
@@ -84,13 +86,13 @@ async def measure(params, rounds, refs):
     program = (
         "#include <cublas_v2.h>\n#include <cuda_runtime.h>\n"
         + code
-        + "\n#define GEMM_M 512\n#define GEMM_N 512\n#define GEMM_K 512\n"
+        + f"\n#define GEMM_M {m}\n#define GEMM_N {n}\n#define GEMM_K {k}\n"
         + f'#define GEMM_CASES {len(gc.CASE_NAMES)}\n#define GEMM_OUTPUT "out.bin"\n'
         + driver
     )
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        gc.write_inputs(work / "inputs.bin", 512)
+        gc.write_inputs(work / "inputs.bin", size)
         (work / "eval.cu").write_text(program)
         name = "opt-" + uuid.uuid4().hex[:12]
         cmd = ae._container(
@@ -102,13 +104,14 @@ async def measure(params, rounds, refs):
         log = err.decode(errors="replace")
         if timeout or rc != 0 or ae.l3.guard_status(rc, log) != "pass":
             raise RuntimeError((params, rc, log[-800:]))
-        _, errors, diff = gc.check(work / "out.bin", 512, refs)
+        _, errors, diff = gc.check(work / "out.bin", size, refs)
         if any(errors):
             raise ValueError((params, errors))
         return dict(
             id="-".join(map(str, params)),
             session=f"{params[0]}-{params[1]}",
             sha=sha256(code.encode()).hexdigest(),
+            size=size,
             params=params,
             features=inspect_source(code),
             resources=parse_ptxas(log),
