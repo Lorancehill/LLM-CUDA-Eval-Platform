@@ -19,8 +19,11 @@ TILES = ((2, 4), (4, 4), (8, 4), (2, 8))
 GRID = [(k, s, m, n) for k in (8, 32) for s in (0, 1) for m, n in TILES]
 
 
+PROFILE_GRID = [(k, s, m, 4) for k in (12, 16, 24, 48) for s in (0, 1) for m in (4, 8)]
+
+
 def variant(params):
-    if any(type(x) is not int for x in params) or params not in GRID:
+    if any(type(x) is not int for x in params) or params not in GRID + PROFILE_GRID:
         raise ValueError("unsupported tile")
     k, s, m, n = params
     template = (ROOT / "protocols/v2.1/kernels/20A1.cuh").read_bytes()
