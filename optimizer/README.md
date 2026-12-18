@@ -69,3 +69,65 @@ All four tile comparisons abstained. Keep the threshold fixed. Further work
 needs unseen near-threshold cases, naturally occurring localized faults,
 and a separate equal-budget live model comparison. These exploratory data
 do not establish a policy advantage or change the frozen study.
+
+## One-step profile study
+
+Run from the repo root with an idle sm_120 GPU, Docker and a working host
+Nsight Compute installation with permission to collect performance counters.
+Use new directory names on every run.
+
+```bash
+export OPENBLAS_NUM_THREADS=1
+python -B -m optimizer.profile_study experiments/optprofile01
+python -B -m optimizer.profile_report experiments/optprofile01
+python -B -m optimizer.profile_repeat experiments/optprofile01 experiments/optprofile_repeat01
+python -B -m optimizer.profile_retime experiments/optprofile01 experiments/optprofile_repeat01 experiments/optprofile_retime01
+```
+
+The explicit study command runs a host NCU pass on a Docker-built probe.
+Only the hash-pinned template and driver are supported. Do not substitute
+generated code or an archive binary. The probe skips two matmul launches
+to profile random2. All five numerical cases and driver guards must pass.
+Missing metrics or unexpected units stop the study. NCU duration is never
+a predictor or label. Separate paired-event builds supply median kernel
+time over 30 pairs. The two builds share kernel source and compiler flags,
+but the profiler build omits cuBLAS and the timing loop.
+
+Each 64x64 block starts at a 4x4 thread tile. Keep the parent, grow TM to
+8 or switch the lane mapping on both axes. Train on BK 8 and 32 in both
+mappings. Reserve BK 12, 16, 24 and 48 in both mappings for evaluation.
+Use the nearest training parent under squared Euclidean distance after
+scaling each feature by its training range with a floor of 0.05. Break ties
+by training order. Transfer that parent's fractional time savings for each
+action and require a prediction of at least 3% to edit. Static features
+are log2(BK) and mapping. Hardware features are DRAM throughput, L2 hit
+rate, SM throughput, achieved occupancy (as fractions), and shared-load
+bank conflicts per shared-load wavefront. The combined model concatenates
+both vectors. The fixed rule always grows TM.
+
+The runner saves choices before collecting test timings. The report rebuilds
+choices from raw CSV and training data before scoring. For each parent,
+gain is 1 minus selected time divided by parent time. Regret is selected
+time divided by the fastest of the three times minus 1. A slowdown counts
+when gain is at most -3%. Mean values weight each parent equally.
+
+### Exploratory results on RTX 5060 Laptop, 512 square FP32
+
+| Rule | Mean gain | Reverse order, same choices | Mean regret, first run | Fastest | Slowdowns |
+|---|---:|---:|---:|---:|---:|
+| Fixed | 5.81% | 5.67% | 5.24% | 1/8 | 3/8 |
+| Static | 6.78% | 6.72% | 4.04% | 3/8 | 2/8 |
+| NCU | 8.56% | 8.58% | 1.98% | 5/8 | 1/8 |
+| Combined | 8.45% | 8.49% | 2.06% | 5/8 | 1/8 |
+
+A second NCU pass changed one coarse label. All eight hardware-only choices
+repeated. The combined method changed one choice at BK 24, mapping 1, from
+remap to grow. With repeated choices and reverse timings its gain was 8.26%.
+The hardware-only advantage over static mostly came from BK 16. All rules
+made the same harmful edit at BK 12, mapping 0 (6.7% slower on first timing).
+
+These eight decisions share timings within each BK pair. The reverse run
+remeasures the same cases. The split holds out BK values from this fit only.
+One template family, one GPU and one size cannot establish generalization.
+Kernel time savings exclude compilation, profiling and search overhead.
+No live LLM comparison, independent generation claims or knowledge-base writes.

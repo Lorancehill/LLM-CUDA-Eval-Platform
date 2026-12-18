@@ -67,3 +67,20 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(s["fixed"]["slowdowns"], 8)
         self.assertAlmostEqual(s["fixed"]["mean_regret"], 0.2)
         self.assertEqual(s["combined"]["fastest"], 8)
+
+
+class RepeatTests(unittest.TestCase):
+    def test_repeat_detects_disagreement(self):
+        from copy import deepcopy
+
+        from optimizer.profile_repeat import compare
+
+        profiles = {p: {"metrics": sample(30)} for p in TRAIN + TEST}
+        first = decisions(profiles, dict.fromkeys(plan()["train"], 10))
+        second = deepcopy(first)
+        second[1]["choices"]["combined"]["action"] = "grow"
+        changes = compare(first, second)
+        self.assertEqual(changes["combined"], [TEST[1]])
+        self.assertFalse(changes["ncu"])
+        with self.assertRaises(ValueError):
+            compare(first, second[::-1])

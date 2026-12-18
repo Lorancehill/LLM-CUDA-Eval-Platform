@@ -59,22 +59,29 @@ def score(choices, times):
     return {"summary": summary, "detail": detail}
 
 
-def audit(root):
+def reconstruct(root, repeat=None):
     schedule = plan()
     same_json(schedule, read(root / "plan.json"))
     profiles = {}
     for p in schedule["profile"]:
-        metrics = parse((root / f"{key(p)}.csv").read_text())
+        source = repeat if repeat is not None and p not in schedule["train"] else root
+        metrics = parse((source / f"{key(p)}.csv").read_text())
         profiles[p] = {
             "params": p,
             "sha": sha256(variant(p).encode()).hexdigest(),
             "metrics": metrics,
             "label": profiler.classify_bottleneck(metrics)[0],
         }
-        same_json(profiles[p], read(root / f"{key(p)}.json"))
+        same_json(profiles[p], read(source / f"{key(p)}.json"))
     train = timings(root, "train", schedule["train"])
     choices = decisions(profiles, train)
-    same_json(choices, read(root / "choices.json"))
+    same_json(choices, read((repeat or root) / "choices.json"))
+    return choices
+
+
+def audit(root):
+    choices = reconstruct(root)
+    schedule = plan()
     return score(choices, timings(root, "test", schedule["test"]))
 
 
