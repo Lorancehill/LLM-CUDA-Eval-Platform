@@ -57,15 +57,16 @@ def plan():
         "drift": 0.10,
         "criterion": "Fewer timed batches and less total process + check time than fixed 60, no opposite decisive outcome vs either long run and at least 75% decisive coverage. Never force a tie.",
         "budget": 60,
+        "retry_rule": "Abstain on retry flags or disjoint clean intervals.",
     }
 
 
 def assess(x):
+    if len(x) != 3:
+        raise ValueError("expected three arms")
     n = len(x[0])
-    if (
-        n not in LOOKS
-        or len(x) != 3
-        or any(len(v) != n or any(not isfinite(t) or t <= 0 for t in v) for v in x)
+    if n not in LOOKS or any(
+        len(v) != n or any(not isfinite(t) or t <= 0 for t in v) for v in x
     ):
         raise ValueError("invalid triplets")
     flags = []
@@ -76,7 +77,7 @@ def assess(x):
             flags.append(a + " spike")
         if max(windows) / min(windows) > 1.10:
             flags.append(a + " drift")
-    gains = sorted(100 * (1 - b / a) for a, b in zip(x[0], x[1], strict=True))
+    gains = sorted(100 * (a - b) / a for a, b in zip(x[0], x[1], strict=True))
     q = LOOKS[n]
     lo, hi = gains[q], gains[-1 - q]
     state = (
@@ -143,7 +144,17 @@ def resolve(first, second=None):
         return first["state"]
     if first["n"] + second["n"] > 60:
         raise ValueError("budget exceeded")
-    return "uncertain" if second["flags"] else second["state"]
+    if second["flags"] or disjoint(first, second):
+        return "uncertain"
+    return second["state"]
+
+
+def disjoint(first, second):
+    if first["flags"] or second["flags"]:
+        return False
+    a, b = first["bounds"]
+    c, d = second["bounds"]
+    return b < c or d < a
 
 
 async def run(root):

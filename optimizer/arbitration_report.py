@@ -18,6 +18,9 @@ def feedback(first, second=None):
     """Only material, clean wins are eligible for optimizer training."""
     state = exp.resolve(first, second)
     active = second if second is not None else first
+    warnings = first["flags"] + (second["flags"] if second else [])
+    if second and exp.disjoint(first, second):
+        warnings.append("disjoint intervals")
     return {
         "state": state,
         "usable": state in exp.ARMS[:2],
@@ -25,7 +28,7 @@ def feedback(first, second=None):
         "gain": active["gain"],
         "retested": second is not None,
         "rounds": first["n"] + (second["n"] if second else 0),
-        "warnings": first["flags"] + (second["flags"] if second else []),
+        "warnings": warnings,
     }
 
 

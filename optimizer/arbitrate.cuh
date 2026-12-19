@@ -24,7 +24,7 @@ static int assess(double x[][60],int n) {
         if(hi/lo>1.10) return -1;
     }
     double gains[60];
-    for(int i=0;i<n;++i) gains[i]=100*(1-x[1][i]/x[0][i]);
+    for(int i=0;i<n;++i) gains[i]=100*(x[0][i]-x[1][i])/x[0][i];
     std::sort(gains,gains+n);
     const int q=n==12 ? 1 : (n==24 ? 5 : 7);
     return gains[q]>1 || gains[n-1-q]<-1;

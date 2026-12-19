@@ -72,3 +72,15 @@ class ArbitrationTests(unittest.TestCase):
         self.assertEqual(exp.parse(lines[:36], "512", "early")["n"], 12)
         with self.assertRaises(ValueError):
             exp.parse(lines, "512", "early")
+
+    def test_abstain_on_incompatible_clean_runs(self):
+        initial = exp.assess(series(30, 100))
+        later = exp.assess(series(30, 103))
+        result = feedback(initial, later)
+        self.assertFalse(result["usable"])
+        self.assertEqual(result["state"], "uncertain")
+        self.assertIn("disjoint intervals", result["warnings"])
+        for value in (99, 101):
+            self.assertEqual(exp.assess(series(12, value))["state"], "tie")
+        with self.assertRaises(ValueError):
+            exp.assess([])
