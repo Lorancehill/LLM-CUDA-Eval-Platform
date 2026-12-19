@@ -8,14 +8,15 @@ from pathlib import Path
 from statistics import median
 from time import perf_counter
 
-from optimizer import interaction, selective, wave_study
+from optimizer import interaction, reuse, selective, wave_study
 from optimizer.actions import TEST, TILES, TRAIN, decide, plan, source
 from optimizer.budget_run import docker, fixture_program
 from optimizer.features import parse_ptxas
 from optimizer.pilot import samples
 from optimizer.profile_study import save
 
-RESIDENCY = (*wave_study.SUITES, "selective")
+PROBES = ("selective", "reuse")
+RESIDENCY = (*wave_study.SUITES, *PROBES)
 SIZES = TRAIN + TEST
 
 
@@ -23,6 +24,7 @@ def shapes(suite):
     return {
         "main": SIZES,
         "selective": selective.SIZES,
+        "reuse": reuse.SIZES,
         "factorial": interaction.SIZES,
         "holdout": interaction.HOLDOUT,
         "waves": wave_study.SIZES,
@@ -34,6 +36,7 @@ def experiment_plan(suite):
     return {
         "main": plan,
         "selective": selective.plan,
+        "reuse": reuse.plan,
         "factorial": interaction.plan,
         "holdout": interaction.holdout_plan,
         "waves": wave_study.plan,
@@ -44,7 +47,7 @@ def experiment_plan(suite):
 def program(a, *, suite="main"):
     render = source if suite == "main" else interaction.source
     code = fixture_program(render(a), shapes(suite), offset="A")
-    if suite == "selective":
+    if suite in PROBES:
         if code.count("paired_r < 30") != 1:
             raise ValueError("unexpected benchmark")
         code = "#include <cstdlib>\n" + code.replace(
@@ -114,7 +117,7 @@ async def run(root, *, suite="main"):
         phases = (
             wave_study.PHASES if suite in RESIDENCY else ("train", "test", "reverse")
         )
-        if suite == "selective":
+        if suite in PROBES:
             phases = selective.PHASES
         for phase in phases:
             prefix = "GEMM_SHORT_PROBE=1 " if phase == "probe" else ""
@@ -124,9 +127,11 @@ async def run(root, *, suite="main"):
                 save(root / "decisions.json", {s: decide(s, train) for s in TEST})
             (root / phase).mkdir()
             order = schedule[phase]
-            for start in range(0, len(order), 12):
+            single = suite == "reuse" and phase == "probe"
+            width = 1 if single else 12
+            for start in range(0, len(order), width):
                 jobs = []
-                batch = order[start : start + 12]
+                batch = order[start : start + width]
                 for s, a in batch:
                     d = w / f"{phase}-{s}-{a}"
                     d.mkdir()
@@ -135,7 +140,9 @@ async def run(root, *, suite="main"):
                     jobs.append(
                         f"(cd {d.name} && " + timed(f"{prefix}../{a} {selector}") + ")"
                     )
+                launched = perf_counter()
                 await docker(w, " && ".join(jobs))
+                wall = perf_counter() - launched
                 for s, a in batch:
                     d = w / f"{phase}-{s}-{a}"
                     begin = perf_counter()
@@ -158,6 +165,8 @@ async def run(root, *, suite="main"):
                             5 if phase == "probe" else 30,
                         ),
                     )
+                    if single:
+                        row["launch_s"] = wall
                     if suite in RESIDENCY:
                         row["capacity"] = wave_study.capacity(
                             (d / "capacity.txt").read_text()
