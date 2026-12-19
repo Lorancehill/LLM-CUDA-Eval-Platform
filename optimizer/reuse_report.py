@@ -54,27 +54,31 @@ def net(row, base, calls):
     ]
 
 
-def replay(previous, training, root):
-    frozen = reuse.freeze(previous, training)
-    same_json(read(root / "frozen.json"), frozen)
-    pred = frozen["predictions"]
-    history = read(training / "frozen.json")["history"]
-    old = {s: selective.predict(s, history) for s in pred}
-    plans = {str(n): policies(pred, old, n) for n in reuse.HORIZONS}
-    d = root / "events"
-    same_json(read(d / "plan.json"), reuse.plan())
+def measurements(d, suite, schedule, sizes, *, retest=None):
+    same_json(read(d / "plan.json"), schedule)
     build = read(d / "build.json")
     for a in PARAMS:
-        same_json(build[a]["sha"], digest(a, suite="reuse"))
+        same_json(build[a]["sha"], digest(a, suite=suite))
     builds = {a: validate_cost(build[a]["container_s"]) for a in PARAMS}
-    probe, test, reverse = [load(d, p, suite="reuse") for p in selective.PHASES]
+    paths = {p: d for p in selective.PHASES}
+    if retest is not None:
+        same_json(
+            read(retest / "plan.json"),
+            {k: v for k, v in schedule.items() if k != "probe"},
+        )
+        repeated = read(retest / "build.json")
+        for a in PARAMS:
+            same_json(repeated[a]["sha"], build[a]["sha"])
+        paths.update(test=retest, reverse=retest)
+    probe, test, reverse = [load(paths[p], p, suite=suite) for p in selective.PHASES]
+    orders = {"test": test, "reverse": reverse}
     rows = {}
     caps = {}
-    for s in pred:
+    for s in sizes:
         costs = {}
         for a in PARAMS:
             for phase in selective.PHASES:
-                row = read(d / phase / f"{s}-{a}.json")
+                row = read(paths[phase] / phase / f"{s}-{a}.json")
                 cap = row["capacity"]
                 same_json(cap, caps.setdefault(a, cap))
                 if cap["sms"] * cap["blocks_per_sm"] != (SLOTS if a == "both" else 104):
@@ -90,6 +94,17 @@ def replay(previous, training, root):
             "stable": min(PARAMS, key=test[s].__getitem__)
             == min(PARAMS, key=reverse[s].__getitem__),
         }
+    return rows, builds, orders
+
+
+def replay(previous, training, root):
+    frozen = reuse.freeze(previous, training)
+    same_json(read(root / "frozen.json"), frozen)
+    pred = frozen["predictions"]
+    history = read(training / "frozen.json")["history"]
+    old = {s: selective.predict(s, history) for s in pred}
+    plans = {str(n): policies(pred, old, n) for n in reuse.HORIZONS}
+    rows, builds, _ = measurements(root / "events", "reuse", reuse.plan(), pred)
     summary = {}
     for h, methods in plans.items():
         n = int(h)

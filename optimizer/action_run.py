@@ -8,14 +8,14 @@ from pathlib import Path
 from statistics import median
 from time import perf_counter
 
-from optimizer import interaction, reuse, selective, wave_study
+from optimizer import interaction, reuse, selective, uncertainty, wave_study
 from optimizer.actions import TEST, TILES, TRAIN, decide, plan, source
 from optimizer.budget_run import docker, fixture_program
 from optimizer.features import parse_ptxas
 from optimizer.pilot import samples
 from optimizer.profile_study import save
 
-PROBES = ("selective", "reuse")
+PROBES = ("selective", "reuse", "uncertainty")
 RESIDENCY = (*wave_study.SUITES, *PROBES)
 SIZES = TRAIN + TEST
 
@@ -25,6 +25,7 @@ def shapes(suite):
         "main": SIZES,
         "selective": selective.SIZES,
         "reuse": reuse.SIZES,
+        "uncertainty": uncertainty.SIZES,
         "factorial": interaction.SIZES,
         "holdout": interaction.HOLDOUT,
         "waves": wave_study.SIZES,
@@ -37,6 +38,7 @@ def experiment_plan(suite):
         "main": plan,
         "selective": selective.plan,
         "reuse": reuse.plan,
+        "uncertainty": uncertainty.plan,
         "factorial": interaction.plan,
         "holdout": interaction.holdout_plan,
         "waves": wave_study.plan,
@@ -87,12 +89,16 @@ async def build(root, w, suite):
     save(root / "build.json", records)
 
 
-async def run(root, *, suite="main"):
+async def run(root, *, suite="main", retest=False):
+    if retest and suite != "uncertainty":
+        raise ValueError("retest requires frozen uncertainty decisions")
     import async_eval as ae
     import gemm_checks as gc
 
     root.mkdir(parents=True, exist_ok=False)
     schedule = experiment_plan(suite)
+    if retest:
+        schedule.pop("probe")
     sizes = shapes(suite)
     save(root / "plan.json", schedule)
     save(
@@ -127,7 +133,7 @@ async def run(root, *, suite="main"):
                 save(root / "decisions.json", {s: decide(s, train) for s in TEST})
             (root / phase).mkdir()
             order = schedule[phase]
-            single = suite == "reuse" and phase == "probe"
+            single = suite in ("reuse", "uncertainty") and phase == "probe"
             width = 1 if single else 12
             for start in range(0, len(order), width):
                 jobs = []
@@ -187,5 +193,6 @@ if __name__ == "__main__":
         choices=("main", "factorial", "holdout", *RESIDENCY),
         default="main",
     )
+    cli.add_argument("--retest", action="store_true")
     args = cli.parse_args()
-    asyncio.run(run(args.root, suite=args.suite))
+    asyncio.run(run(args.root, suite=args.suite, retest=args.retest))
