@@ -8,7 +8,7 @@ from pathlib import Path
 from statistics import median
 from time import perf_counter
 
-from optimizer import interaction
+from optimizer import interaction, wave_study
 from optimizer.actions import TEST, TILES, TRAIN, decide, plan, source
 from optimizer.budget_run import docker, fixture_program
 from optimizer.features import parse_ptxas
@@ -23,6 +23,8 @@ def shapes(suite):
         "main": SIZES,
         "factorial": interaction.SIZES,
         "holdout": interaction.HOLDOUT,
+        "waves": wave_study.SIZES,
+        "wave_check": wave_study.CHECK,
     }[suite]
 
 
@@ -31,12 +33,15 @@ def experiment_plan(suite):
         "main": plan,
         "factorial": interaction.plan,
         "holdout": interaction.holdout_plan,
+        "waves": wave_study.plan,
+        "wave_check": wave_study.check_plan,
     }[suite]()
 
 
 def program(a, *, suite="main"):
     render = source if suite == "main" else interaction.source
-    return fixture_program(render(a), shapes(suite), offset="A")
+    code = fixture_program(render(a), shapes(suite), offset="A")
+    return wave_study.instrument(code, a) if suite in wave_study.SUITES else code
 
 
 def digest(action, *, suite="main"):
@@ -49,7 +54,10 @@ def timed(cmd):
 
 async def build(root, w, suite):
     records = {}
-    for a in interaction.ACTIONS if suite != "main" else TILES:
+    actions = TILES if suite == "main" else interaction.ACTIONS
+    if suite in wave_study.SUITES:
+        actions = wave_study.PARAMS
+    for a in actions:
         (w / "eval.cu").write_text(program(a, suite=suite))
         start = perf_counter()
         await docker(
@@ -94,7 +102,12 @@ async def run(root, *, suite="main"):
             refs[size] = gc.prepare(size)
             gc.write_inputs(w / f"{size}.bin", size)
         train = {s: {} for s in TRAIN}
-        for phase in ("train", "test", "reverse"):
+        phases = (
+            wave_study.PHASES
+            if suite in wave_study.SUITES
+            else ("train", "test", "reverse")
+        )
+        for phase in phases:
             if phase not in schedule:
                 continue
             if phase == "test" and suite == "main":
@@ -130,6 +143,10 @@ async def run(root, *, suite="main"):
                         process_s=float((d / "seconds.txt").read_text()),
                         **samples((d / "paired.txt").read_text(), 30),
                     )
+                    if suite in wave_study.SUITES:
+                        row["capacity"] = wave_study.capacity(
+                            (d / "capacity.txt").read_text()
+                        )
                     save(root / phase / f"{s}-{a}.json", row)
                     if phase == "train":
                         train[s][a] = median(row["kernel"])
@@ -142,7 +159,9 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser()
     cli.add_argument("root", type=Path)
     cli.add_argument(
-        "--suite", choices=("main", "factorial", "holdout"), default="main"
+        "--suite",
+        choices=("main", "factorial", "holdout", *wave_study.SUITES),
+        default="main",
     )
     args = cli.parse_args()
     asyncio.run(run(args.root, suite=args.suite))
