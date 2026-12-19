@@ -26,13 +26,17 @@ LIMITS = {
 }
 
 
-def program():
+def program(*, sizes=SIZES, benchmark=None):
+    if not 1 <= len(sizes) <= 26:
+        raise ValueError("invalid selector range")
+    if benchmark is None:
+        benchmark = Path(__file__).with_suffix(".cuh").read_text()
     raw = (ROOT / "gemm_driver.cuh").read_bytes()
     if sha256(raw).hexdigest() != DRIVER:
         raise ValueError("guard driver changed")
     driver = raw.decode()
     before, body = driver.split("int main(){")
-    table = ",".join("{" + ",".join(map(str, dimensions(s))) + "}" for s in SIZES)
+    table = ",".join("{" + ",".join(map(str, dimensions(s))) + "}" for s in sizes)
     head = """int run(int rows,int cols,int inner,int reverse,int arm){"""
     body = (
         body.replace("constexpr int rows=GEMM_M, cols=GEMM_N, inner=GEMM_K;", "")
@@ -70,7 +74,7 @@ def program():
         + before
         + "\n".join("namespace " + a + " {\n" + source(a) + "\n}" for a in ARMS[:2])
         + "\n"
-        + Path(__file__).with_suffix(".cuh").read_text()
+        + benchmark
         + head
         + body
         + main.replace("TABLE", table)
