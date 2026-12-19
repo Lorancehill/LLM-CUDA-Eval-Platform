@@ -28,7 +28,7 @@ def load(root, phase, *, suite="main"):
             [size, a, phase, digest(a, suite=suite), "pass", [0] * 5, expected],
         )
         for key in ("kernel", "reference"):
-            if len(r[key]) != 30 or any(
+            if len(r[key]) != (5 if phase == "probe" else 30) or any(
                 type(t) not in (int, float) or not isfinite(t) or t <= 0 for t in r[key]
             ):
                 raise ValueError(path)

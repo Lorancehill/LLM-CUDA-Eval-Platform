@@ -8,19 +8,21 @@ from pathlib import Path
 from statistics import median
 from time import perf_counter
 
-from optimizer import interaction, wave_study
+from optimizer import interaction, selective, wave_study
 from optimizer.actions import TEST, TILES, TRAIN, decide, plan, source
 from optimizer.budget_run import docker, fixture_program
 from optimizer.features import parse_ptxas
 from optimizer.pilot import samples
 from optimizer.profile_study import save
 
+RESIDENCY = (*wave_study.SUITES, "selective")
 SIZES = TRAIN + TEST
 
 
 def shapes(suite):
     return {
         "main": SIZES,
+        "selective": selective.SIZES,
         "factorial": interaction.SIZES,
         "holdout": interaction.HOLDOUT,
         "waves": wave_study.SIZES,
@@ -31,6 +33,7 @@ def shapes(suite):
 def experiment_plan(suite):
     return {
         "main": plan,
+        "selective": selective.plan,
         "factorial": interaction.plan,
         "holdout": interaction.holdout_plan,
         "waves": wave_study.plan,
@@ -41,7 +44,13 @@ def experiment_plan(suite):
 def program(a, *, suite="main"):
     render = source if suite == "main" else interaction.source
     code = fixture_program(render(a), shapes(suite), offset="A")
-    return wave_study.instrument(code, a) if suite in wave_study.SUITES else code
+    if suite == "selective":
+        if code.count("paired_r < 30") != 1:
+            raise ValueError("unexpected benchmark")
+        code = "#include <cstdlib>\n" + code.replace(
+            "paired_r < 30", 'paired_r < (std::getenv("GEMM_SHORT_PROBE") ? 5 : 30)'
+        )
+    return wave_study.instrument(code, a) if suite in RESIDENCY else code
 
 
 def digest(action, *, suite="main"):
@@ -55,7 +64,7 @@ def timed(cmd):
 async def build(root, w, suite):
     records = {}
     actions = TILES if suite == "main" else interaction.ACTIONS
-    if suite in wave_study.SUITES:
+    if suite in RESIDENCY:
         actions = wave_study.PARAMS
     for a in actions:
         (w / "eval.cu").write_text(program(a, suite=suite))
@@ -103,11 +112,12 @@ async def run(root, *, suite="main"):
             gc.write_inputs(w / f"{size}.bin", size)
         train = {s: {} for s in TRAIN}
         phases = (
-            wave_study.PHASES
-            if suite in wave_study.SUITES
-            else ("train", "test", "reverse")
+            wave_study.PHASES if suite in RESIDENCY else ("train", "test", "reverse")
         )
+        if suite == "selective":
+            phases = selective.PHASES
         for phase in phases:
+            prefix = "GEMM_SHORT_PROBE=1 " if phase == "probe" else ""
             if phase not in schedule:
                 continue
             if phase == "test" and suite == "main":
@@ -122,7 +132,9 @@ async def run(root, *, suite="main"):
                     d.mkdir()
                     os.link(w / f"{s}.bin", d / "inputs.bin")
                     selector = chr(65 + sizes.index(s))
-                    jobs.append(f"(cd {d.name} && " + timed(f"../{a} {selector}") + ")")
+                    jobs.append(
+                        f"(cd {d.name} && " + timed(f"{prefix}../{a} {selector}") + ")"
+                    )
                 await docker(w, " && ".join(jobs))
                 for s, a in batch:
                     d = w / f"{phase}-{s}-{a}"
@@ -141,9 +153,12 @@ async def run(root, *, suite="main"):
                         guard="pass",
                         check_s=check_s,
                         process_s=float((d / "seconds.txt").read_text()),
-                        **samples((d / "paired.txt").read_text(), 30),
+                        **samples(
+                            (d / "paired.txt").read_text(),
+                            5 if phase == "probe" else 30,
+                        ),
                     )
-                    if suite in wave_study.SUITES:
+                    if suite in RESIDENCY:
                         row["capacity"] = wave_study.capacity(
                             (d / "capacity.txt").read_text()
                         )
@@ -160,7 +175,7 @@ if __name__ == "__main__":
     cli.add_argument("root", type=Path)
     cli.add_argument(
         "--suite",
-        choices=("main", "factorial", "holdout", *wave_study.SUITES),
+        choices=("main", "factorial", "holdout", *RESIDENCY),
         default="main",
     )
     args = cli.parse_args()
