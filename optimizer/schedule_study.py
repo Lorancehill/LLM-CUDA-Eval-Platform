@@ -84,7 +84,7 @@ def datasets(live, training, archive):
     }
 
 
-def simulate(batch, rule, seed):
+def simulate(batch, rule, seed, *, rank=None):
     policy = Scheduler(rule, seed)
     order = sorted(batch)
     random.Random(seed).shuffle(order)
@@ -94,7 +94,10 @@ def simulate(batch, rule, seed):
     elapsed = 0.0
     total = fsum(best.values())
     while queue:
-        item, explore = policy.pick(queue)
+        if rank is None:
+            item, explore = policy.pick(queue)
+        else:
+            item, explore = max(queue, key=rank), False
         queue.remove(item)
         sid = item.session
         result = batch[sid][item.step - 1]
