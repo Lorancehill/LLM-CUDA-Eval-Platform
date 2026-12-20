@@ -68,7 +68,9 @@ async def run(root):
     await benchmark(root, sys.modules[__name__])
 
 
-async def benchmark(root, study, *, runtime=False, warmup=False, reference=8):
+async def benchmark(
+    root, study, *, runtime=False, warmup=False, reference=8, verify_device=None
+):
     import async_eval as ae
     import gemm_checks as gc
 
@@ -91,6 +93,8 @@ async def benchmark(root, study, *, runtime=False, warmup=False, reference=8):
             await docker(w, "nvcc -O3 -arch=sm_120 driver.cu -lcublas -o compare")
             costs[str(n)] = perf_counter() - start
         save(root / "build.json", costs)
+        if verify_device is not None:
+            await verify_device(work[reference], root)
         refs = {}
         for s in study.SIZES:
             refs[s] = gc.prepare(s)

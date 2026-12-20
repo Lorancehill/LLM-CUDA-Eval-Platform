@@ -26,13 +26,15 @@ SIZES = (
 THIN = tuple(s for d in (16, 32, 65, 96) for s in (f"{d}x3072x768", f"3072x{d}x768"))
 ARMS = interaction.ACTIONS + ("half_m", "half_n", "small", "strided")
 GRID_CONTROL = ("small", "half_n", "extra_small", "extra_half_n")
+ROW_PARENTS = ("deep_k", "both", "half_n", "small")
+ROW_CONTROL = ROW_PARENTS + tuple("rows_" + a for a in ROW_PARENTS)
 CALLS = 500000
 DRAWS = 256
 COST = 0.817278512
 
 
 def pool(n):
-    if n == GRID_CONTROL:
+    if n == GRID_CONTROL or n == ROW_CONTROL:
         return n
     if isinstance(n, tuple):
         if len(n) not in (3, 4, 5) or len(set(n)) != len(n) or not set(n) <= set(ARMS):
@@ -44,14 +46,17 @@ def pool(n):
 
 
 def source(a):
-    if a in GRID_CONTROL[2:]:
-        # Use the same compiled device function, changing only grid.x on the host.
-        parent = a.removeprefix("extra_")
-        launch = (
-            "void launch_gemm" + actions.source(parent).split("void launch_gemm")[1]
+    if a in GRID_CONTROL[2:] or a in ROW_CONTROL[4:]:
+        # Use the same compiled device function, changing only the grid on the host.
+        parent = a.split("_", 1)[1]
+        change = (
+            (" / BM);", " / BM + 64 / BM);")
+            if a.startswith("rows_")
+            else (" / BN,", " / BN + 1,")
         )
+        launch = "void launch_gemm" + source(parent).split("void launch_gemm")[1]
         for old, new in (
-            (" / BN,", " / BN + 1,"),
+            change,
             ("matmul<<<", parent + "::matmul<<<"),
         ):
             if launch.count(old) != 1:

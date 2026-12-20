@@ -65,9 +65,9 @@ async def collect(params, refs, dest, *, size=512, tile=None):
     if tile is None:
         code = variant(params)
     else:
-        from optimizer.actions import source
+        from optimizer.multi import ARMS, source
 
-        if params is not None or tile not in ("small", "half_m", "half_n", "keep"):
+        if params is not None or tile not in ARMS:
             raise ValueError("invalid tile probe")
         code = source(tile)
     driver = (ROOT / "gemm_driver.cuh").read_bytes()
