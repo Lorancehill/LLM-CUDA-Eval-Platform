@@ -63,3 +63,14 @@ class PayoffTests(unittest.TestCase):
         )
         self.assertEqual(z["net_faster"], comb(24, 12))
         self.assertAlmostEqual(z["mean_saved_s"], 4.8)
+
+    def test_repeat_reverses_only_screening(self):
+        plan = self.study.plan()
+        self.study.repeat = True
+        repeated = self.study.plan()
+        self.assertEqual(repeated.pop("warmup"), e.SIZES[0])
+        order = [(p, s) for p, g in plan.pop("schedule") for s in g]
+        self.assertEqual(
+            order[::-1], [(p, s) for p, g in repeated.pop("schedule") for s in g]
+        )
+        self.assertEqual(plan, repeated)

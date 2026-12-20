@@ -68,7 +68,7 @@ async def run(root):
     await benchmark(root, sys.modules[__name__])
 
 
-async def benchmark(root, study, *, runtime=False):
+async def benchmark(root, study, *, runtime=False, warmup=False):
     import async_eval as ae
     import gemm_checks as gc
 
@@ -96,6 +96,19 @@ async def benchmark(root, study, *, runtime=False):
             refs[s] = gc.prepare(s)
             for n in {8} if runtime else {study.pool(p, s) for p in study.POLICIES}:
                 gc.write_inputs(work[n] / f"{s}.bin", s)
+        if warmup:
+            s = study.SIZES[0]
+            (root / "warmup").mkdir()
+            await batch(
+                root / "warmup",
+                work[8],
+                refs,
+                8,
+                [(s, "first")],
+                study.SIZES,
+                prefix_dir="warmup-",
+                runtime=runtime,
+            )
         for p, group in study.schedule():
             n = study.pool(p, group[0])
             if any(study.pool(p, s) != n for s in group):

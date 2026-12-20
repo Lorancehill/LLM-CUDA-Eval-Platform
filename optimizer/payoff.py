@@ -52,7 +52,8 @@ class Study:
     SIZES = SIZES
     POLICIES = POLICIES
 
-    def __init__(self, rows, cost):
+    def __init__(self, rows, cost, repeat=False):
+        self.repeat = repeat
         if len(rows) != 110 or set(rows).intersection(SIZES):
             raise ValueError("invalid development cohort")
         self.cost = validate_cost(cost)
@@ -75,10 +76,13 @@ class Study:
         return risk.base(s) + (() if p == "base" else (p,))
 
     def schedule(self):
-        for i, g in enumerate(GROUPS):
+        for i, g in (
+            reversed(list(enumerate(GROUPS))) if self.repeat else enumerate(GROUPS)
+        ):
             j = i % 3
-            for p in POLICIES[j:] + POLICIES[:j]:
-                yield p, g
+            order = POLICIES[j:] + POLICIES[:j]
+            for p in order[::-1] if self.repeat else order:
+                yield p, g[::-1] if self.repeat else g
 
     def drivers(self):
         return {8: m.program(8, SIZES, runtime=True)}
@@ -86,6 +90,7 @@ class Study:
     def plan(self):
         return {
             "sizes": SIZES,
+            **({"warmup": SIZES[0]} if self.repeat else {}),
             "schedule": list(self.schedule()),
             "pools": {p: [self.pool(p, s) for s in SIZES] for p in POLICIES},
             "predictions": self.pred,
@@ -99,17 +104,18 @@ class Study:
         }
 
 
-def study(paths):
+def study(paths, repeat=False):
     a, b, c, d, e = paths
     rows = feature_probe.history(a, b, c)
     for root, sizes in ((d, unified.SIZES), (e, risk.SIZES)):
         source = read(root / "summary.json")["rows"]
         rows.update({s: source[s] for s in sizes})
-    return Study(rows, incremental_cost(e))
+    return Study(rows, incremental_cost(e), repeat)
 
 
 if __name__ == "__main__":
     import sys
 
-    root, *paths = map(Path, sys.argv[1:])
-    asyncio.run(benchmark(root, study(paths), runtime=True))
+    repeat = sys.argv[-1] == "--repeat"
+    root, *paths = map(Path, sys.argv[1:-1] if repeat else sys.argv[1:])
+    asyncio.run(benchmark(root, study(paths, repeat), runtime=True, warmup=repeat))

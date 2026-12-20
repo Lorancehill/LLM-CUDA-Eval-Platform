@@ -53,6 +53,8 @@ def sensitivity(rows, costs, study, control, order):
 
 
 def report(root, study):
+    if study.repeat:
+        load(root / "warmup", 8, study.SIZES[0], "first")
     summary, rows = evaluate(root, study, shared=True)
     build = summary["base"]["build"]
     costs = {}
@@ -154,8 +156,9 @@ if __name__ == "__main__":
     import sys
     from pathlib import Path
 
-    root, *paths = map(Path, sys.argv[1:])
-    study = exp.study(paths)
+    repeat = sys.argv[-1] == "--repeat"
+    root, *paths = map(Path, sys.argv[1:-1] if repeat else sys.argv[1:])
+    study = exp.study(paths, repeat)
     z = report(root, study)
     save(root / "summary.json", z)
     export(root / "decisions.csv", z, study)
