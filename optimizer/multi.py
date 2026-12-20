@@ -32,7 +32,7 @@ COST = 0.817278512
 
 def pool(n):
     if isinstance(n, tuple):
-        if len(n) not in (3, 5) or len(set(n)) != len(n) or not set(n) <= set(ARMS):
+        if len(n) not in (3, 4, 5) or len(set(n)) != len(n) or not set(n) <= set(ARMS):
             raise ValueError("unsupported shortlist")
         return n
     if n not in (4, 8):
