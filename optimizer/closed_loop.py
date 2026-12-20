@@ -5,7 +5,6 @@ from pathlib import Path
 from statistics import median
 
 from optimizer import arbitrate, interleave, reuse, selective, uncertainty, wave_study
-from optimizer.arbitration_report import feedback
 
 METHODS = ("loop", "static", "point", "always", "fixed", "wave")
 # Ordered requests, with a declared expected reuse count per shape.
@@ -110,21 +109,45 @@ def times(events):
     return {a: median(v) for a, v in zip(ARMS, by_arm, strict=True)}
 
 
-def update(method, s, decision, first, second, history):
+def route(base, first, second=None):
+    if base not in ARMS:
+        raise ValueError("invalid fallback")
+    state = arbitrate.resolve(first, second)
+    strict = state if state in ARMS else base
+    label = state if state in ARMS and not first["flags"] else None
+    deploy = strict
+    if state == "uncertain" and second and not first["flags"] and not second["flags"]:
+        (lo, hi), (lo2, hi2) = first["bounds"], second["bounds"]
+        if min(lo, lo2) > 0 and max(lo, lo2) > 1:
+            deploy = "both"
+        elif max(hi, hi2) < 0 and min(hi, hi2) < -1:
+            deploy = "deep_k"
+    return {
+        "state": state,
+        "strict": strict,
+        "label": label,
+        "provisional": deploy,
+        "third_needed": state == "uncertain",
+    }
+
+
+def update(method, s, decision, first, second, history, *, provisional=False):
     base = decision["base"]
     if decision["phase"] in ARMS:
         return {"choice": base, "state": "single", "learned": False}
     if decision["phase"] == "fixed":
         result = first["decision"]
         usable = result["state"] in ARMS
+        choice = result["state"] if usable else base
+        label = choice if usable and not result["flags"] else None
     else:
-        result = feedback(first["decision"], second["decision"] if second else None)
-        usable = result["usable"]
-    choice = result["state"] if usable else base
-    learned = usable and method != "static" and not first["decision"]["flags"]
+        result = route(base, first["decision"], second["decision"] if second else None)
+        choice = result["provisional" if provisional else "strict"]
+        label = result["label"]
+    learned = label is not None and method != "static"
     if learned:
         history[s] = {
             "times": times((second or first)["events"]),
-            "choices": {"wave": base, "full": choice},
+            "choices": {"wave": base, "full": label},
         }
     return {"choice": choice, "state": result["state"], "learned": learned}

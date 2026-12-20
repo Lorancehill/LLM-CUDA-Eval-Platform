@@ -13,7 +13,7 @@ from optimizer.budget_run import docker
 from optimizer.profile_study import save
 
 
-async def batch(w, s, refs, jobs):
+async def batch(w, s, refs, jobs, *, sizes=cl.SIZES):
     import gemm_checks as gc
 
     cmds = []
@@ -29,7 +29,7 @@ async def batch(w, s, refs, jobs):
             "both": "ONLY_ARM=1 ",
             "deep_k": "ONLY_ARM=0 ",
         }.get(phase, "")
-        selector = chr(65 + cl.SIZES.index(s))
+        selector = chr(65 + sizes.index(s))
         cmd = f"{prefix}../compare {selector} {int(phase in ('retry', 'reverse'))}"
         cmds.append(f"(cd {d.name} && " + timed(cmd) + ")")
     await docker(w, " && ".join(cmds))
