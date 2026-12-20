@@ -4,6 +4,7 @@ import asyncio
 import tempfile
 from hashlib import sha256
 from pathlib import Path
+from time import perf_counter
 
 from optimizer import arbitrate as arb
 from optimizer import closed_loop, interleave, wave_study
@@ -73,7 +74,7 @@ def decide(s, first, retry=None, third=None):
     return outcome
 
 
-async def run(root, sizes=SIZES):
+async def run(root, sizes=SIZES, *, policy=None):
     import async_eval as ae
     import gemm_checks as gc
 
@@ -82,6 +83,8 @@ async def run(root, sizes=SIZES):
     save(
         root / "env.json", {"git": ae._git_snapshot(), "env": ae.collect_env_snapshot()}
     )
+    if policy is not None:
+        save(root / "policy.json", policy.config())
     with tempfile.TemporaryDirectory() as tmp:
         w = Path(tmp)
         (w / "driver.cu").write_text(program(sizes))
@@ -101,6 +104,13 @@ async def run(root, sizes=SIZES):
             retry = await measure(s, "retry") if arb.retry(first["decision"]) else None
             result = decide(s, first, retry)
             save(root / f"{s}-before.json", result)
+            if policy is not None:
+                begin = perf_counter()
+                prediction = policy.predict(s, first, retry)
+                save(
+                    root / f"{s}-policy.json",
+                    {"decision": prediction, "seconds": perf_counter() - begin},
+                )
             if result["third_needed"]:
                 result = decide(s, first, retry, await measure(s, "fixed"))
             save(root / f"{s}-choices.json", result)
