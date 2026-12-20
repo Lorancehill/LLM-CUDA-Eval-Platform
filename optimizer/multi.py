@@ -31,6 +31,10 @@ COST = 0.817278512
 
 
 def pool(n):
+    if isinstance(n, tuple):
+        if n not in (ARMS[:4] + ("half_m",), ARMS[:4] + ("half_n",)):
+            raise ValueError("unsupported shortlist")
+        return n
     if n not in (4, 8):
         raise ValueError("unsupported pool")
     return ARMS[:n]
@@ -44,6 +48,7 @@ def source(a):
 
 def program(n, sizes=SIZES):
     arms = pool(n)
+    n = len(arms)
     body = "\n".join("namespace " + a + " {\n" + source(a) + "\n}" for a in arms)
     body += f"\nconstexpr int ARM_COUNT={n};\n"
     body += (
@@ -82,6 +87,7 @@ def order(n, r, reverse):
 
 def parse(lines, s, n, phase):
     names = pool(n) + ("cublas",)
+    n = len(names) - 1
     width = n + 1
     rounds = 2 * width if phase in ("first", "retry") else 2 * width * (30 // width)
     if len(lines) != rounds * width:
