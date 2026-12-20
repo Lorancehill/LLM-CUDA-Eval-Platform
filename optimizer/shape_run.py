@@ -68,7 +68,7 @@ async def run(root):
     await benchmark(root, sys.modules[__name__])
 
 
-async def benchmark(root, study):
+async def benchmark(root, study, *, runtime=False):
     import async_eval as ae
     import gemm_checks as gc
 
@@ -94,7 +94,7 @@ async def benchmark(root, study):
         refs = {}
         for s in study.SIZES:
             refs[s] = gc.prepare(s)
-            for n in {study.pool(p, s) for p in study.POLICIES}:
+            for n in {8} if runtime else {study.pool(p, s) for p in study.POLICIES}:
                 gc.write_inputs(work[n] / f"{s}.bin", s)
         for p, group in study.schedule():
             n = study.pool(p, group[0])
@@ -102,12 +102,13 @@ async def benchmark(root, study):
                 raise ValueError("mixed pools in batch")
             data = await batch(
                 root / p,
-                work[n],
+                work[8 if runtime else n],
                 refs,
                 n,
                 [(s, "first") for s in group],
                 study.SIZES,
                 prefix_dir=p + "-",
+                runtime=runtime,
             )
             for s in group:
                 start = perf_counter()
@@ -117,7 +118,15 @@ async def benchmark(root, study):
                     {"winner": winner, "seconds": perf_counter() - start},
                 )
         for phase, seq in (("forward", study.SIZES), ("reverse", study.SIZES[::-1])):
-            await batch(root, work[8], refs, 8, [(s, phase) for s in seq], study.SIZES)
+            await batch(
+                root,
+                work[8],
+                refs,
+                8,
+                [(s, phase) for s in seq],
+                study.SIZES,
+                runtime=runtime,
+            )
 
 
 if __name__ == "__main__":

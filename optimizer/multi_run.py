@@ -12,7 +12,7 @@ from optimizer.budget_run import docker
 from optimizer.profile_study import save
 
 
-async def batch(root, w, refs, n, jobs, sizes, *, prefix_dir=""):
+async def batch(root, w, refs, n, jobs, sizes, *, prefix_dir="", runtime=False):
     import gemm_checks as gc
 
     if prefix_dir and not prefix_dir.removesuffix("-").isalpha():
@@ -26,6 +26,9 @@ async def batch(root, w, refs, n, jobs, sizes, *, prefix_dir=""):
             d.mkdir()
             os.link(w / f"{s}.bin", d / "inputs.bin")
             prefix = "SCREEN=1 " if p in ("first", "retry") else ""
+            if runtime:
+                ids = "".join(str(m.ARMS.index(a)) for a in m.pool(n))
+                prefix += f"GEMM_ARMS={ids} "
             cmd = f"{prefix}../compare {chr(65 + sizes.index(s))} {int(p in ('retry', 'reverse'))}"
             cmds.append(f"(cd {d.name} && " + timed(cmd) + ")")
         await docker(w, " && ".join(cmds))

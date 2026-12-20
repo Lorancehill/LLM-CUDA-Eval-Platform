@@ -26,7 +26,7 @@ LIMITS = {
 }
 
 
-def program(*, sizes=SIZES, benchmark=None, candidates=None):
+def program(*, sizes=SIZES, benchmark=None, candidates=None, runtime=False):
     if not 1 <= len(sizes) <= 26:
         raise ValueError("invalid selector range")
     if benchmark is None:
@@ -76,6 +76,10 @@ def program(*, sizes=SIZES, benchmark=None, candidates=None):
     else:
         # Only callers supplying the pinned expanded pool use this branch.
         kernels = candidates
+        if runtime:
+            main = main.replace(
+                "auto d=dims", "if(!select_arms()) return 91; auto d=dims"
+            )
         main = main.replace("arm<2;", "arm<ARM_COUNT;")
         body = body.replace('arm ? "both.bin" : "deep_k.bin"', "outputs[arm]")
         begin = body.index("if (arm) both::launch_gemm")

@@ -40,14 +40,14 @@ def static_floors(rows, width=5):
     }
 
 
-def evaluate(root, exp):
+def evaluate(root, exp, *, shared=False):
     plan = exp.plan()
     same_json(plan, read(root / "plan.json"))
     build = read(root / "build.json")
     summary = {}
     rows = {}
     for p in exp.POLICIES:
-        pools = {exp.pool(p, s) for s in exp.SIZES}
+        pools = {8} if shared else {exp.pool(p, s) for s in exp.SIZES}
         summary[p] = {
             "build": sum(validate_cost(build[str(n)]) for n in pools),
             "tuning": 0,

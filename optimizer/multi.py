@@ -46,19 +46,30 @@ def source(a):
     return interaction.source(a) if a in interaction.ACTIONS else actions.source(a)
 
 
-def program(n, sizes=SIZES):
+def program(n, sizes=SIZES, *, runtime=False):
     arms = pool(n)
     n = len(arms)
     body = "\n".join("namespace " + a + " {\n" + source(a) + "\n}" for a in arms)
-    body += f"\nconstexpr int ARM_COUNT={n};\n"
+    if runtime and arms != ARMS:
+        raise ValueError("runtime selector requires all arms")
+    if not runtime:
+        body += f"\nconstexpr int ARM_COUNT={n};\n"
+    table = "all_outputs" if runtime else "outputs"
+    files = ",".join(f'"{a}.bin"' for a in arms)
+    body += f"static const char *{table}[]={{" + files + "};\n"
+    if runtime:
+        body += Path(__file__).with_name("runtime.cuh").read_text()
+    index = "selected[arm]" if runtime else "arm"
     body += (
-        "static const char *outputs[]={" + ",".join(f'"{a}.bin"' for a in arms) + "};\n"
+        "void launch_arm(int arm,float *a,float *b,float *c,int m,int n,int k){switch("
+        + index
+        + "){\n"
     )
-    body += "void launch_arm(int arm,float *a,float *b,float *c,int m,int n,int k){switch(arm){\n"
     body += "\n".join(
         f"case {i}: {a}::launch_gemm(a,b,c,m,n,k);break;" for i, a in enumerate(arms)
     )
     return interleave.program(
+        runtime=runtime,
         sizes=sizes,
         benchmark=Path(__file__).with_suffix(".cuh").read_text(),
         candidates=body + "\n}}\n",
