@@ -26,7 +26,7 @@ LIMITS = {
 }
 
 
-def program(*, sizes=SIZES, benchmark=None):
+def program(*, sizes=SIZES, benchmark=None, candidates=None):
     if not 1 <= len(sizes) <= 26:
         raise ValueError("invalid selector range")
     if benchmark is None:
@@ -69,10 +69,22 @@ def program(*, sizes=SIZES, benchmark=None):
         }
         return 0;
     }"""
+    if candidates is None:
+        kernels = "\n".join(
+            "namespace " + a + " {\n" + source(a) + "\n}" for a in ARMS[:2]
+        )
+    else:
+        # Only callers supplying the pinned expanded pool use this branch.
+        kernels = candidates
+        main = main.replace("arm<2;", "arm<ARM_COUNT;")
+        body = body.replace('arm ? "both.bin" : "deep_k.bin"', "outputs[arm]")
+        begin = body.index("if (arm) both::launch_gemm")
+        end = body.index("GEMM_CHECK(cudaGetLastError());", begin)
+        body = body[:begin] + "launch_arm(arm,a,b,c,rows,cols,inner);\n" + body[end:]
     return (
         "#include <cublas_v2.h>\n#include <cuda_runtime.h>\n#define GEMM_CASES 5\n"
         + before
-        + "\n".join("namespace " + a + " {\n" + source(a) + "\n}" for a in ARMS[:2])
+        + kernels
         + "\n"
         + benchmark
         + head
