@@ -25,12 +25,15 @@ SIZES = (
 )
 THIN = tuple(s for d in (16, 32, 65, 96) for s in (f"{d}x3072x768", f"3072x{d}x768"))
 ARMS = interaction.ACTIONS + ("half_m", "half_n", "small", "strided")
+GRID_CONTROL = ("small", "half_n", "extra_small", "extra_half_n")
 CALLS = 500000
 DRAWS = 256
 COST = 0.817278512
 
 
 def pool(n):
+    if n == GRID_CONTROL:
+        return n
     if isinstance(n, tuple):
         if len(n) not in (3, 4, 5) or len(set(n)) != len(n) or not set(n) <= set(ARMS):
             raise ValueError("unsupported shortlist")
@@ -41,6 +44,20 @@ def pool(n):
 
 
 def source(a):
+    if a in GRID_CONTROL[2:]:
+        # Use the same compiled device function, changing only grid.x on the host.
+        parent = a.removeprefix("extra_")
+        launch = (
+            "void launch_gemm" + actions.source(parent).split("void launch_gemm")[1]
+        )
+        for old, new in (
+            (" / BN,", " / BN + 1,"),
+            ("matmul<<<", parent + "::matmul<<<"),
+        ):
+            if launch.count(old) != 1:
+                raise ValueError("unexpected tile launcher")
+            launch = launch.replace(old, new)
+        return launch
     if a == "strided":
         return pilot.variant((32, 1, 4, 4))
     return interaction.source(a) if a in interaction.ACTIONS else actions.source(a)
