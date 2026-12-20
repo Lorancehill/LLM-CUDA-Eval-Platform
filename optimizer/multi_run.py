@@ -12,15 +12,17 @@ from optimizer.budget_run import docker
 from optimizer.profile_study import save
 
 
-async def batch(root, w, refs, n, jobs, sizes):
+async def batch(root, w, refs, n, jobs, sizes, *, prefix_dir=""):
     import gemm_checks as gc
 
+    if prefix_dir and not prefix_dir.removesuffix("-").isalpha():
+        raise ValueError("invalid measurement directory prefix")
     records = {}
     for start in range(0, len(jobs), 4):
         group = jobs[start : start + 4]
         cmds = []
         for s, p in group:
-            d = w / f"{s}-{p}"
+            d = w / f"{prefix_dir}{s}-{p}"
             d.mkdir()
             os.link(w / f"{s}.bin", d / "inputs.bin")
             prefix = "SCREEN=1 " if p in ("first", "retry") else ""
@@ -28,7 +30,7 @@ async def batch(root, w, refs, n, jobs, sizes):
             cmds.append(f"(cd {d.name} && " + timed(cmd) + ")")
         await docker(w, " && ".join(cmds))
         for s, p in group:
-            d = w / f"{s}-{p}"
+            d = w / f"{prefix_dir}{s}-{p}"
             begin = perf_counter()
             checks = {}
             for a in m.pool(n):

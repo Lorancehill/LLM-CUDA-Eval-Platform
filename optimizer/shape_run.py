@@ -63,20 +63,26 @@ def plan():
 
 
 async def run(root):
+    import sys
+
+    await benchmark(root, sys.modules[__name__])
+
+
+async def benchmark(root, study):
     import async_eval as ae
     import gemm_checks as gc
 
     root.mkdir(parents=True, exist_ok=False)
-    save(root / "plan.json", plan())
+    save(root / "plan.json", study.plan())
     save(
         root / "env.json", {"git": ae._git_snapshot(), "env": ae.collect_env_snapshot()}
     )
-    for p in POLICIES:
+    for p in study.POLICIES:
         (root / p).mkdir()
     with tempfile.TemporaryDirectory() as tmp:
         work = {}
         costs = {}
-        for i, (n, src) in enumerate(drivers().items()):
+        for i, (n, src) in enumerate(study.drivers().items()):
             w = Path(tmp) / str(i)
             w.mkdir()
             work[n] = w
@@ -86,14 +92,22 @@ async def run(root):
             costs[str(n)] = perf_counter() - start
         save(root / "build.json", costs)
         refs = {}
-        for s in SIZES:
+        for s in study.SIZES:
             refs[s] = gc.prepare(s)
-            for n in (4, 8, shortlist(s)):
+            for n in {study.pool(p, s) for p in study.POLICIES}:
                 gc.write_inputs(work[n] / f"{s}.bin", s)
-        for p, group in schedule():
-            n = pool(p, group[0])
+        for p, group in study.schedule():
+            n = study.pool(p, group[0])
+            if any(study.pool(p, s) != n for s in group):
+                raise ValueError("mixed pools in batch")
             data = await batch(
-                root / p, work[n], refs, n, [(s, "first") for s in group], SIZES
+                root / p,
+                work[n],
+                refs,
+                n,
+                [(s, "first") for s in group],
+                study.SIZES,
+                prefix_dir=p + "-",
             )
             for s in group:
                 start = perf_counter()
@@ -102,8 +116,8 @@ async def run(root):
                     root / p / f"{s}-choice.json",
                     {"winner": winner, "seconds": perf_counter() - start},
                 )
-        for phase, seq in (("forward", SIZES), ("reverse", SIZES[::-1])):
-            await batch(root, work[8], refs, 8, [(s, phase) for s in seq], SIZES)
+        for phase, seq in (("forward", study.SIZES), ("reverse", study.SIZES[::-1])):
+            await batch(root, work[8], refs, 8, [(s, phase) for s in seq], study.SIZES)
 
 
 if __name__ == "__main__":

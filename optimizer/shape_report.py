@@ -25,8 +25,8 @@ def score(times, arms, winner):
     }
 
 
-def static_floors(rows):
-    """Post hoc static five-arm oracles, never used to select live arms."""
+def static_floors(rows, width=5):
+    """Post hoc static fixed-width oracles, never used to select live arms."""
 
     def floor(times, arms):
         return regret(times, min(arms, key=times.get))
@@ -36,11 +36,11 @@ def static_floors(rows):
             order: mean(floor(row[order]["us"], arms) for row in rows.values())
             for order in ORDERS
         }
-        for arms in combinations(m.ARMS, 5)
+        for arms in combinations(m.ARMS, width)
     }
 
 
-def report(root):
+def evaluate(root, exp):
     plan = exp.plan()
     same_json(plan, read(root / "plan.json"))
     build = read(root / "build.json")
@@ -89,6 +89,11 @@ def report(root):
             + c * mean(t[o]["runtime_us"] for o in ORDERS) / 1e6
             for c in plan["calls"]
         }
+    return summary, rows
+
+
+def report(root):
+    summary, rows = evaluate(root, exp)
     passed = summary["shape"]["tuning"] < summary["full"]["tuning"] and all(
         summary["shape"][o]["mean"] <= 1 for o in ORDERS
     )
