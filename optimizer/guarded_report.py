@@ -78,7 +78,7 @@ def passes(data):
     )
 
 
-def report(root, study):
+def report(root, study, *, supplement=None):
     probes, rows = evaluate(root, study, shared=True)
     load(root / "warmup", 8, study.SIZES[0], "first")
     costs = {}
@@ -90,6 +90,15 @@ def report(root, study):
                 read(root / p / f"{s}-choice.json")["seconds"]
             )
     decisions = {p: dict.fromkeys(study.SIZES, p) for p in g.POLICIES} | study.choices
+    if supplement:
+        if decisions.keys() & supplement.keys():
+            raise ValueError("supplement shadows a registered policy")
+        for choices in supplement.values():
+            if set(choices) != set(study.SIZES) or not set(choices.values()) <= set(
+                g.POLICIES
+            ):
+                raise ValueError("invalid supplementary allocation")
+        decisions.update(supplement)
     build = probes["base"]["build"]
     calls = study.plan()["calls"]
 
@@ -130,7 +139,8 @@ def report(root, study):
     }
 
 
-def export(root, z, study):
+def export(root, z, study, *, supplement=None):
+    choices = study.choices | (supplement or {})
     save(root / "summary.json", z)
     with (root / "decisions.csv").open("x", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f)
@@ -153,7 +163,7 @@ def export(root, z, study):
         for s, row in z["rows"].items():
             for o in ORDERS:
                 for name in z["summary"]:
-                    p = study.choices[name][s] if name in study.choices else name
+                    p = choices[name][s] if name in choices else name
                     x = row[p][o]
                     w.writerow(
                         [

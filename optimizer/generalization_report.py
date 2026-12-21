@@ -145,9 +145,10 @@ def replay(root, paths):
     return runs, results, aggregate(results, runs[0])
 
 
-def export(root, runs, results, z):
+def export(root, runs, results, z, *, supplement=None):
+    choices = runs[0].choices | (supplement or {})
     for i, (study, result) in enumerate(zip(runs, results, strict=True), 1):
-        gr.export(root / f"run{i}", result, study)
+        gr.export(root / f"run{i}", result, study, supplement=supplement)
     save(root / "summary.json", z)
     with (root / "stability.csv").open("x", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f)
@@ -170,7 +171,7 @@ def export(root, runs, results, z):
         )
         for s in runs[0].SIZES:
             for name, d in z["policies"].items():
-                p = runs[0].choices[name][s] if name in runs[0].choices else name
+                p = choices[name][s] if name in choices else name
                 row = d["per_shape"][s]
                 w.writerow(
                     [
