@@ -168,7 +168,7 @@ def export(root, runs, results, z):
                 "selection_pct",
             ]
         )
-        for s in SIZES:
+        for s in runs[0].SIZES:
             for name, d in z["policies"].items():
                 p = runs[0].choices[name][s] if name in runs[0].choices else name
                 row = d["per_shape"][s]
