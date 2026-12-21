@@ -80,21 +80,21 @@ def passes(data):
 
 def report(root, study):
     probes, rows = evaluate(root, study, shared=True)
-    load(root / "warmup", 8, g.SIZES[0], "first")
+    load(root / "warmup", 8, study.SIZES[0], "first")
     costs = {}
-    for s in g.SIZES:
+    for s in study.SIZES:
         costs[s] = {}
         for p in g.POLICIES:
             _, cost = load(root / p, study.pool(p, s), s, "first")
             costs[s][p] = cost + validate_cost(
                 read(root / p / f"{s}-choice.json")["seconds"]
             )
-    decisions = {p: dict.fromkeys(g.SIZES, p) for p in g.POLICIES} | study.choices
+    decisions = {p: dict.fromkeys(study.SIZES, p) for p in g.POLICIES} | study.choices
     build = probes["base"]["build"]
     calls = study.plan()["calls"]
 
     def replay(choices):
-        metrics = project(rows, costs, choices, dict.fromkeys(g.SIZES, 1), build)
+        metrics = project(rows, costs, choices, dict.fromkeys(study.SIZES, 1), build)
         for o in ORDERS:
             for key in ("coverage_loss", "selection_loss"):
                 metrics[o][key] = mean(rows[s][p][o][key] for s, p in choices.items())
@@ -125,7 +125,7 @@ def report(root, study):
         "rows": rows,
         "curve": [
             replay(g.allocate(study.pred["hardware"], n))
-            for n in range(len(g.SIZES) + 1)
+            for n in range(len(study.SIZES) + 1)
         ],
     }
 

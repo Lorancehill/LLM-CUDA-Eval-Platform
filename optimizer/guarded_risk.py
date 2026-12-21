@@ -51,13 +51,13 @@ def benefit(row, s, extra):
     return mean(gain(row[o]["us"]) for o in ORDERS)
 
 
-def forecast(rows, cap, mode):
+def forecast(rows, cap, mode, sizes=SIZES):
     train = {s: h.vector(s, cap, mode) for s in rows}
     targets = {
         s: {a: benefit(row, s, a) for a in POLICIES[1:]} for s, row in rows.items()
     }
     out = {}
-    for s in SIZES:
+    for s in sizes:
         x = h.vector(s, cap, mode)
         dist = {
             t: sum((i - j) ** 2 for i, j in zip(x, y, strict=True))
@@ -93,10 +93,13 @@ class Study:
 
     def __init__(self, rows, cap):
         self.cap = cap
-        self.pred = {mode: forecast(rows, cap, mode) for mode in ("tile", "hardware")}
+        self.pred = {
+            mode: forecast(rows, cap, mode, self.SIZES) for mode in ("tile", "hardware")
+        }
         self.choices = {mode: allocate(pred) for mode, pred in self.pred.items()}
         self.choices["fixed"] = {
-            s: "grow" if i % 2 == i // 2 % 2 else "base" for i, s in enumerate(SIZES)
+            s: "grow" if i % 2 == i // 2 % 2 else "base"
+            for i, s in enumerate(self.SIZES)
         }
         self.choices["same_grow"] = {
             s: "grow" if p != "base" else p for s, p in self.choices["hardware"].items()
@@ -108,13 +111,13 @@ class Study:
         return risk.base(s) + (() if p == "base" else (p,))
 
     def schedule(self):
-        for i in range(0, len(SIZES), 4):
+        for i in range(0, len(self.SIZES), 4):
             j = i // 4 % 3
             for p in POLICIES[j:] + POLICIES[:j]:
-                yield p, SIZES[i : i + 4]
+                yield p, self.SIZES[i : i + 4]
 
     def drivers(self):
-        return {8: h.dev.program(SIZES)}
+        return {8: h.dev.program(self.SIZES)}
 
     async def verify(self, w, root):
         actual = await h.dev.read_device(w)
@@ -123,7 +126,7 @@ class Study:
 
     def plan(self):
         return {
-            "sizes": SIZES,
+            "sizes": self.SIZES,
             "capacity": self.cap,
             "schedule": list(self.schedule()),
             "budget": BUDGET,
