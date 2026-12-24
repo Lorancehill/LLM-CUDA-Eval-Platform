@@ -16,6 +16,7 @@ DRIVER = "3bd5a8a005f5d1baad3ba2cad67d593f1108fea7e3524091c7e9502a270e614e"
 BANK = "l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum"
 WAVES = "l1tex__data_pipe_lsu_wavefronts_mem_shared_op_ld.sum"
 METRICS = (*profiler.METRICS, BANK, WAVES)
+COUNTERS = ("sm__ctas_launched.sum", "smsp__inst_executed.sum")
 
 
 def parse(raw):
@@ -55,13 +56,20 @@ def parse(raw):
     return result
 
 
-async def collect(params, refs, dest, *, size=512):
+async def collect(params, refs, dest, *, size=512, tile=None):
     import async_eval as ae
     import gemm_checks as gc
     from gemm_shape import dimensions
 
     m, n, k = dimensions(size)
-    code = variant(params)
+    if tile is None:
+        code = variant(params)
+    else:
+        from optimizer.multi import ARMS, source
+
+        if params is not None or tile not in ARMS:
+            raise ValueError("invalid tile probe")
+        code = source(tile)
     driver = (ROOT / "gemm_driver.cuh").read_bytes()
     if sha256(driver).hexdigest() != DRIVER:
         raise ValueError("driver changed")
@@ -82,7 +90,9 @@ async def collect(params, refs, dest, *, size=512):
             raise RuntimeError(err[-500:])
         args = shlex.split(profiler.build_ncu_cmd("probe", "matmul", ae.get_ncu_bin()))
         args[args.index("--launch-skip") + 1] = "2"
-        args[args.index("--metrics") + 1] = ",".join(METRICS)
+        args[args.index("--metrics") + 1] = ",".join(
+            METRICS if tile is None else (*METRICS, *COUNTERS)
+        )
         args[1:1] = ["--print-units", "base"]
         rc, out, err, timeout = await ae._run_host(args, 120, cwd=tmp)
         raw = out.decode(errors="replace")
@@ -96,7 +106,7 @@ async def collect(params, refs, dest, *, size=512):
         metrics = parse(raw)
         return {
             **({"size": size} if size != 512 else {}),
-            "params": params,
+            **({"params": params} if tile is None else {"tile": tile}),
             "sha": sha256(code.encode()).hexdigest(),
             "metrics": metrics,
             "label": profiler.classify_bottleneck(metrics)[0],

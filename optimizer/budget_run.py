@@ -28,9 +28,15 @@ SIZES = TRAIN + TEST
 
 
 def program(f, a):
+    return fixture_program(source(f, a), SIZES)
+
+
+def fixture_program(code, sizes, *, offset="0"):
+    if offset not in ("0", "A") or not 1 <= len(sizes) <= (10 if offset == "0" else 26):
+        raise ValueError("invalid selector range")
     driver = (ROOT / "gemm_driver.cuh").read_text()
     bench = (ROOT / "paired.cuh").read_text()
-    table = ",".join("{" + ",".join(map(str, dimensions(size))) + "}" for size in SIZES)
+    table = ",".join("{" + ",".join(map(str, dimensions(size))) + "}" for size in sizes)
     main = (
         """int main(int argc,char **argv){
     const int shapes[][3]={"""
@@ -40,6 +46,7 @@ def program(f, a):
     auto dims=shapes[argv[1][0]-'0'];
     const int rows=dims[0],cols=dims[1],inner=dims[2];"""
     )
+    main = main.replace("'0'", f"'{offset}'")
     # Fixed number of event launches within each shape, independent of variant speed.
     bench = bench.replace("paired_r < 5", "paired_r < 30").replace(
         "if (paired_target < paired_calls) paired_calls = int(paired_target);", ""
@@ -57,7 +64,7 @@ def program(f, a):
     )
     return (
         "#include <cublas_v2.h>\n#include <cuda_runtime.h>\n"
-        + source(f, a)
+        + code
         + '\n#define GEMM_CASES 5\n#define GEMM_OUTPUT "out.bin"\n'
         + driver
     )
